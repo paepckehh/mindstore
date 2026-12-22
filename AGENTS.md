@@ -30,6 +30,29 @@ sync with every change that alters behavior.
   gotchas is in `ARCHITECTURE.md` §1 — read it before touching `internal/store` or
   `internal/filestore`.
 
+## Frontend and realtime invariants
+
+The design and its reasons are in `ARCHITECTURE.md` §2–§3; these rules hold on their own:
+
+- Plain ES modules and CSS, embedded, no framework and no build step. Text stays
+  crisp only when nodes are moved with `translate` + `scale`; never apply
+  perspective, rotation or `translateZ` to a node card, and never keep
+  `will-change` in a stylesheet.
+- All motion runs through the one spring engine. Camera flights never overshoot,
+  and `prefers-reduced-motion` replaces flights, impulses and parallax with a
+  dissolve.
+- Node cards are mounted only while visible. Do not render a whole subtree into the
+  DOM.
+- Change events are published only after the commit and the RAM image swap, and
+  carry the space's `seq`. Presence is never stored and never replayed. A slow
+  subscriber is evicted, never waited for.
+- The server orders every change; there is no CRDT and no operational transform.
+  Client-side optimistic changes are marked pending and reconciled on the server's
+  acknowledgement.
+- The view lives in the URL (`/s/{space}/n/{node}`); a reload or a returning session
+  must land on the same view.
+- UI text is German.
+
 ## Storage invariants
 
 - Writes go through the central write queue only. No handler, job or test helper
@@ -37,9 +60,9 @@ sync with every change that alters behavior.
 - The RAM image is updated only after the SQLite commit of the batch. Code that
   publishes before committing breaks crash consistency.
 - Node IDs are random UUIDv4 only. No counters, no sortable or stateful IDs.
-- Fan-out and depth limits (255 / 255 / 255) are enforced by the schema (`CHECK`
-  constraints on `child_count` and `depth`, root count by the writer). Do not add a
-  second application-side limit.
+- Fan-out and depth limits (255 roots, 255 children, 255 levels) are enforced by the
+  schema (`CHECK` constraints on `child_count` and `depth`, the root count per space
+  by the writer). Do not add a second application-side limit.
 - Schema changes are migration steps in strictly ascending order, each one
   transaction that bumps `meta.schema_version`. `schema.sql` stays idempotent
   (`CREATE … IF NOT EXISTS`), and a fresh database must end up with the same schema

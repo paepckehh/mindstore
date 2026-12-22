@@ -5,8 +5,9 @@ canvas where users grow a tree of nodes (≤255 roots, ≤255 children per node,
 This document is the single source of truth for the design; `AGENTS.md` holds the
 working rules. Status per section: **[set]** fixed, **[plan]** designed, not yet built.
 
-Planned sections, added in this order as each is designed: 1 Storage (this revision),
-2 Node API + canvas frontend, 3 Auth (OIDC), 4 AI agent integration.
+Planned sections, added in this order as each is designed: 1 Storage, 2 WebUI,
+3 Mind-spaces and realtime push, 4 Node API, 5 Auth (OIDC), 6 AI agent integration.
+§1 is designed, §2–§3 are designed as a vision and drive §4–§5; none is built yet.
 
 ## 1. Storage layer
 
@@ -78,19 +79,22 @@ caller → Enqueue(ops...) → *Future ──▶ ring channel (bounded)
 - Rule checks that need the committed state (parent exists, root count) are executed by
   the writer inside its transaction; the single connection makes them race-free.
 - The RAM image is updated strictly after `COMMIT` returned — it is a projection of
-  committed state and can never be ahead of the WAL.
+  committed state and can never be ahead of the WAL. The image swap is followed by the
+  push of the batch's change events (3.3), so subscribers never see an event the image
+  does not already hold.
 
 ### 1.3 RAM image [plan]
 
-`store.Image` holds every node: a map `id → *Node` and per node the children as a
-`[]*Node` sorted by position. Nodes are immutable values: an edit allocates a new `Node`
-and replaces the pointer; appending a child copies the parent's children slice. A
-`sync.RWMutex` guards the maps — the writer holds the write lock only for the pointer
-swap after a commit, readers take the read lock to pick pointers and then read lock-free.
-Tree reads (children, ancestors, subtree) resolve pointers in memory. SQLite is read
-only where SQL is the right tool: integrity check, maintenance, later full-text search.
+`store.Image` holds every node, one image per space: a map `id → *Node` and per node
+the children as a `[]*Node` sorted by position. Nodes are immutable values: an edit
+allocates a new `Node` and replaces the pointer; appending a child copies the parent's
+children slice. A `sync.RWMutex` per space guards the maps — the writer holds the write
+lock only for the pointer swap after a commit, readers take the read lock to pick
+pointers and then read lock-free. Tree reads (children, ancestors, subtree) resolve
+pointers in memory. SQLite is read only where SQL is the right tool: integrity
+check, maintenance, later full-text search.
 
-Startup: open, migrate, `SELECT` all nodes ordered by depth, build the image, then serve.
+Startup: open, migrate, `SELECT` all nodes ordered by depth, build the images, then serve.
 
 ### 1.4 Identity and time [set]
 
@@ -147,8 +151,16 @@ CREATE TABLE blobs (                -- one row per stored object, see 1.5
   created_at INTEGER NOT NULL
 ) STRICT;
 
+CREATE TABLE spaces (               -- one mind-space, see §3
+  id         BLOB PRIMARY KEY CHECK (length(id) = 16),  -- the seeded default space is all-zero bytes ending in 0x01
+  name       TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 128),
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE nodes (
   id           BLOB PRIMARY KEY CHECK (length(id) = 16),
+  space_id     BLOB NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
   parent_id    BLOB REFERENCES nodes(id) ON DELETE CASCADE,
   pos          INTEGER NOT NULL CHECK (pos BETWEEN 1 AND 255),
   depth        INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 255),
@@ -163,7 +175,8 @@ CREATE TABLE nodes (
   updated_by   TEXT NOT NULL,
   CHECK ((depth = 1) = (parent_id IS NULL))
 ) STRICT;
-CREATE UNIQUE INDEX nodes_sibling_pos ON nodes(parent_id, pos);
+CREATE UNIQUE INDEX nodes_sibling_pos ON nodes(space_id, parent_id, pos);
+CREATE INDEX nodes_roots ON nodes(space_id) WHERE parent_id IS NULL;
 CREATE INDEX nodes_content ON nodes(content_hash) WHERE content_hash IS NOT NULL;
 
 CREATE TABLE bookmarks (            -- side table of kind 1
@@ -182,8 +195,16 @@ const MaxRoots, MaxChildren, MaxDepth = 255, 255, 255
 type Kind uint8 // 0 plain node, 1 bookmark, 2 markdown, 3 pdf, 4 office document
 type Sum [64]byte
 
+type Space struct {
+    ID         uuid.UUID
+    Name       string
+    CreatedAt  time.Time
+    CreatedBy  string
+}
+
 type Node struct {
     ID                                  uuid.UUID
+    Space                               uuid.UUID
     Parent                              uuid.UUID // uuid.Nil = root
     Pos, Depth, ChildCount              uint16
     Kind                                Kind
@@ -202,14 +223,16 @@ Rules the schema enforces by itself:
   count query, no application-side check can drift.
 - **Depth cap**: the writer writes `parent.depth + 1`; `CHECK (depth <= 255)` rejects
   a 256th level.
-- **Sibling positions** are unique (`nodes_sibling_pos`); NULL parents are distinct
-  in a unique index, so several roots coexist. Deleting a child shifts the younger
-  siblings left, positions stay gapless 1..child_count.
-- **Root cap** (≤255 rows with `parent_id IS NULL`): counted by the writer inside its
-  transaction — at most 255 rows, no extra column.
+- **Sibling positions** are unique within a space (`nodes_sibling_pos`); NULL
+  parents are distinct in a unique index, so several roots coexist. Deleting a child
+  shifts the younger siblings left, positions stay gapless 1..child_count.
+- **Root cap** (≤255 roots per space): counted by the writer inside its transaction —
+  at most 255 rows, no extra column.
 - **Delete**: collect the subtree with a recursive CTE, decrement the refcount of
   every referenced blob (delete `blobs` rows reaching 0), then delete the node — the
   foreign key cascades the descendants.
+- **Spaces**: every node belongs to exactly one space. `blobs` and the file store are
+  global: the same document in two spaces is stored once.
 
 ### 1.7 Maintenance round [plan]
 
@@ -254,6 +277,173 @@ modified or deleted automatically.
 | `github.com/klauspost/compress` v1.21.0 | zstd snapshots |
 | `github.com/google/uuid` | UUIDv4 |
 
-## 2–4. Node API, frontend, auth, agent
+## 2. WebUI — the mind-space [plan: vision]
 
-Not yet designed.
+### 2.1 One idea
+
+The tree is a galaxy, the camera is a spaceship. Nodes are real, crisp surfaces —
+not blurred sprites — floating in depth; every state change is a physical event: a
+focus jump flies the camera in, children burst out of their parent, the other roots are
+shoved aside ballistically and settle. Prior art splits in two camps, and neither has
+both halves: graph and whiteboard tools (TheBrain, Cosmograph, Miro, Obsidian Canvas)
+are fast but flat and unstructured, or slow at scale; presentation ZUIs (Prezi) fly but
+are linear and disorienting. mindstore binds the two: free spatial flight over a strict,
+collapsible 255/255/255 tree whose structure is visible at every zoom level.
+
+### 2.2 Stack
+
+- No framework, no npm, no build step: plain ES modules and CSS, embedded in the
+  binary like every other asset. A tiny spring engine (~30 lines) replaces an
+  animation library.
+- **No WebGL, no 3D rotation on content.** Nodes are DOM cards moved with
+  `translate` + `scale` only. Scale keeps text pixel-crisp; perspective or
+  `translateZ` resamples text into a blurry bitmap. Depth comes from scale, fog
+  (opacity by distance), shadow, and a parallax backdrop — not from tilt.
+- Layers, back to front: backdrop canvas (starfield dust, slow parallax with the
+  camera), edge canvas (curves from parent to child, redrawn per frame), node layer
+  (DOM cards), HUD (path, palette, presence, minimap).
+- Virtualisation: a node card exists in the DOM only while it is inside 1.5× the
+  viewport and larger than the dot level-of-detail. Budget: ≤ ~600 mounted cards,
+  style writes batched once per animation frame. Below scale 0.45 a node degrades to
+  a dot with its kind color (semantic zoom).
+- `will-change` is set on gesture start and removed at rest; it never lives in a
+  stylesheet.
+
+### 2.3 Login
+
+The scene loads first: an empty dark space with slow drifting dust. Over it, one glass
+card — brand logo, one line, one button „Anmelden mit Authelia". Nothing else.
+After login the card dissolves and the first mind-space flies in.
+
+The session is an absolute 21 days from login: HttpOnly, Secure, SameSite=Lax, a
+signed value (chrony's scheme). No silent renewal — at expiry the login card fades in
+over the untouched scene, the view (focus node, space) is kept in the URL
+(`/s/{space}/n/{node}`), and one click on the button returns to it. Authelia's own
+"remember me" session defaults to one month, longer than ours, so the second click
+normally needs no password.
+
+### 2.4 The scene
+
+- **Empty** (no roots): one ghost node at the center, a dim ring and the hint
+  „Doppelklick, um den ersten Knoten zu schaffen".
+- **Roots**: up to 255 root cards in a loose ring around the center, all closed, scaled
+  to fit, kind-colored icon, title, subtitle. A closed node shows its children as an
+  **orbit** of small dots around it — one dot per child up to 12, then dots plus a
+  count. The orbit is the collapsed state made visible.
+- **Card**: frosted dark glass with a fine rim light, icon by kind (plain, bookmark
+  with its favicon, markdown, PDF, office document), title, one-line subtitle,
+  updated time. Hover: scale 1.03, rim brightens. Drag: follows the pointer with
+  inertia. Drop on another card: moves under it (target gets a soft ring).
+- **Create**: double-click empty space or `N` spawns a card at the pointer; it pops
+  in from scale 0.6 with a slight overshoot and takes focus for typing the title.
+
+### 2.5 Focus — the signature move
+
+Click a card:
+
+1. **Flight**: the camera flies to the clicked node (damped spring, no overshoot on
+   the camera — overshoot on the camera is what makes zoom interfaces nauseating).
+2. **Unlock**: the clicked node settles at the center at full scale; its children
+   burst out of it radially in a staggered wave (inner ones first), each with an
+   outward velocity kick so it overshoots and swings back.
+3. **Push**: every other root is shoved outward along its direction from the center
+   with an impulse falling with distance — near ones fly far, far ones barely move.
+4. **Context**: ancestors stay visible as a dim trail behind (smaller, toward the top),
+   siblings of the focus shrink into an outer ring, deeper open branches scale
+   down ring by ring. Fog and scale tell the depth.
+
+Click a child to dive again; `Backspace`, the trail or a breadcrumb chip zooms out with
+the same flight in reverse. Collapse folds the children back into the orbit.
+
+### 2.6 Motion language
+
+| Motion | Spring (damping ratio ζ / stiffness) | Why |
+|---|---|---|
+| camera flight | ζ 0.9, k 700 | calm, never overshoots |
+| layout shift, push, collapse | ζ 0.8, k 380 + impulse | physical, a touch of bounce |
+| spawn, pop-in | ζ 0.6, k 800 | playful accent, short |
+| color, opacity | ζ 1.0 | never overshoots |
+
+One integrator (semi-implicit Euler, fixed 120 Hz substeps) drives everything.
+`prefers-reduced-motion`: no flights, no parallax drift, no impulses — targets are
+reached with a short dissolve; direct manipulation (drag, pinch, wheel) stays.
+
+### 2.7 Orientation and company
+
+- **Trail + minimap**: the ancestor trail and a small live schematic of the open tree
+  with the viewport frame (a zoomable interface without an overview loses its users).
+- **Command palette** `Ctrl/⌘ K`: instant search over titles of the whole space, jump
+  to any node with a flight.
+- **Presence**: other users appear as small avatar chips on the card they look at, a
+  count in the HUD; click a chip to fly to their view.
+- Keyboard-first: arrows move focus between parent, children and siblings, `Enter`
+  opens, `Esc` steps back, `N` creates.
+
+Style: true-black deep space, one accent color per node kind (low saturation), a single
+embedded sans font with tabular numerals, tabular time, no gradients, no glow —
+restraint is the style. Dark only; an OLED skin uses pure black.
+
+## 3. Mind-spaces and realtime push [plan]
+
+### 3.1 Mind-spaces
+
+A mind-space is one tree with up to 255 roots, shared by many users at once. The
+application holds any number of spaces in one database (1.6); each space has its own
+RAM image, its own change-event sequence and its own subscribers. URLs carry the space:
+`/s/{space}`. Creating and naming spaces is an admin action (5).
+
+### 3.2 Server push: SSE
+
+Clients write with ordinary `POST`/`PATCH`/`DELETE` requests and read changes over one
+`EventSource` per tab at `GET /api/v1/s/{space}/events`. Push is one-directional,
+which is exactly what SSE is built for (auto-reconnect, `Last-Event-ID`, plain HTTP
+through proxies); the bidirectional traffic of Figma or Google Docs is what WebSockets
+are for, and the writes here are a few per minute per user.
+
+Per space a **hub** goroutine owns the subscriber set (no locks, register / unregister /
+publish through channels):
+
+- The event is serialized once; every subscriber gets the same byte slice.
+- Each subscriber has a small buffered channel; a full buffer evicts that subscriber
+  (the hub closes its channel, the browser reconnects) — one slow client never stalls
+  the others or the writer.
+- Every event carries the space's sequence number `seq`; a ring of the last 1024
+  events per space answers `Last-Event-ID`. A gap older than the ring gets a `reset`
+  event instead of silence: the client refetches the snapshot.
+- A comment heartbeat every 15 s keeps proxies and NATs open; headers:
+  `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`,
+  `X-Accel-Buffering: no`, flushed after every event.
+
+Events: `hello` (you, users online, current `seq`), `node.upsert` (the whole node after
+the server normalized it), `node.delete`, `space.rename`, `presence`,
+`presence.leave`, `reset`. **Presence is ephemeral**: view and selection of a user,
+  sent by the client at most 10 times per second, relayed latest-wins, never stored,
+  never replayed; a client silent for 30 s is shown as gone.
+
+The reverse proxy must not buffer the stream (Caddy flushes `text/event-stream` by
+itself, `flush_interval -1` forces it; nginx needs `proxy_buffering off`, HTTP/1.1 to
+the upstream and a raised read timeout). Serving over HTTP/2 matters: HTTP/1.1
+allows a browser only six connections per host, across all tabs.
+
+### 3.3 Writes and consistency
+
+1. The client applies its own change immediately and marks it pending.
+2. The write queue commits the batch, the RAM image is swapped.
+3. The hub publishes `node.upsert` with the server's result (final position, depth,
+   timestamps); the client reconciles and clears `pending`.
+4. Incoming events that touch one of the client's own pending changes are dropped
+   until its own acknowledgement arrives — the local change is the better guess.
+
+The server is the only authority and orders every change, so conflicting edits resolve
+per field, last write wins; a move under a full parent, a cycle or a 256th level is
+rejected with an error for that node. No CRDT, no operational transform: both exist
+for editing without a central authority, and there is one here.
+
+Snapshot on load: `GET /api/v1/s/{space}` returns every node of the space with the
+`seq` at that moment; the client opens the stream with that `seq` as `Last-Event-ID`, so
+no change is lost and none is applied twice.
+
+## 4–6. Node API, auth, agent
+
+Not yet designed. §2 and §3 fix what the API must provide: node CRUD and move, content
+upload and download, snapshot, events, presence, search, spaces.
