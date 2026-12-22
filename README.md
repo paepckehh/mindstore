@@ -1,0 +1,288 @@
+<p align="center">
+  <img src="assets/hero.svg" alt="mindstore — Mission Control. Public read. Auth write. One mind-space tree." width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Go-1.27-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27">
+  <img src="https://img.shields.io/badge/CGO-free-10B981?style=for-the-badge&logo=go&logoColor=white" alt="CGO-free">
+  <img src="https://img.shields.io/badge/static-one_binary-7C3AED?style=for-the-badge&logo=linux&logoColor=white" alt="one static binary">
+  <img src="https://img.shields.io/badge/SQLite-WAL+RAM_image-06B6D4?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite WAL + RAM image">
+  <img src="https://img.shields.io/badge/realtime-SSE_shared-EC4899?style=for-the-badge&logo=rss&logoColor=white" alt="SSE shared stream">
+  <img src="https://img.shields.io/badge/auth-OIDC_%2F_Authelia-F59E0B?style=for-the-badge&logo=keycloak&logoColor=white" alt="OIDC / Authelia">
+  <img src="https://img.shields.io/badge/files-BLAKE3--512_content_addressed-BRIGHTGREEN?style=for-the-badge&logo=files&logoColor=white" alt="BLAKE3-512 content addressed">
+  <img src="https://img.shields.io/badge/tests-race--clean-BRIGHTGREEN?style=for-the-badge&logo=go&logoColor=white" alt="race-clean tests">
+</p>
+
+<h1 align="center">mindstore</h1>
+<p align="center"><strong>A living tree of ideas for your team — without the login wall.</strong><br>
+Public read. OIDC-gated writes. One static Go binary. Zero CDN. Zero framework.</p>
+
+<p align="center">
+  <a href="#-the-tour"><kbd>The tour</kbd></a> ·
+  <a href="#-quickstart"><kbd>Quickstart</kbd></a> ·
+  <a href="#-whats-inside"><kbd>What's inside</kbd></a> ·
+  <a href="#-api"><kbd>API</kbd></a> ·
+  <a href="#-storage-under-the-hood"><kbd>Storage</kbd></a> ·
+  <a href="#-testing"><kbd>Testing</kbd></a> ·
+  <a href="ARCHITECTURE.md"><kbd>ARCHITECTURE.md</kbd></a>
+</p>
+
+---
+
+> [!IMPORTANT]
+> **Debitor internal application — internal use only.**
+
+> [!TIP]
+> **TL;DR** — `make run` → open `http://127.0.0.1:7230` → read everything immediately, no login.
+> Double-click empty space to grow your first node. Log in only when you want to write.
+> Every change appears live for everyone; every state has a shareable deep link.
+
+## 🚀 What is this?
+
+**mindstore** is a single-binary, CGO-free Go application that stores a shared mind-space as
+a strict tree — up to **255 roots**, **255 children per node**, **255 levels deep** — and
+renders it as a spatial **Mission Control observatory** in the browser.
+
+- **Reading is public and barrier-free.** Scene, snapshot, search, downloads, Atlas, live
+  updates and the read-only content stage all work without an account.
+- **Writing needs a session.** OIDC (Authelia) login unlocks create, edit, move, upload,
+  restore, trash and presence. Anonymous write attempts never mutate optimistically; the
+  login popover opens and keeps your view and draft.
+- **Everything is embedded.** HTML, CSS, plain ES modules, SVG crew sprites and the
+  runtime are inside one binary. No npm, no build step, no CDN, no telemetry.
+- **Every change is ordered by the server.** A central write queue commits batches in
+  SQLite, swaps a RAM image strictly after commit, then publishes an SSE event with a
+  monotonic sequence number. No CRDT, no OT, no silent data loss.
+
+## 🖼️ The tour
+
+<p align="center">
+  <img src="assets/screenshots/portal-desktop.jpg" alt="mindstore Mission Control — spatial node canvas, stage, HUD and minimap" width="100%">
+</p>
+
+<p align="center"><sub><em>Mission Control: orbit of roots, orbit dots for collapsed children, content stage, trail, minimap, NOVA and live connection status.</em></sub></p>
+
+## ⚡ Quickstart
+
+```bash
+git clone <this-repo> mindstore && cd mindstore
+make run
+# → http://127.0.0.1:7230 — default space „Start“, public read is live.
+```
+
+Production flavour:
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o mindstore ./cmd/mindstore
+
+BIND_ADDR=0.0.0.0:7230 \
+MINDSTORE_DB_DIR=/var/lib/mindstore/db \
+MINDSTORE_DB_BACKUP_DIR=/var/lib/mindstore/backup \
+MINDSTORE_STORE_DIR=/var/lib/mindstore/store \
+OIDC_ISSUER=https://sso.example.com \
+OIDC_CLIENT_ID=mindstore \
+OIDC_CLIENT_SECRET=… \
+OIDC_REDIRECT_URL=https://mindstore.example.com/api/auth/callback \
+OIDC_ADMIN_GROUP=admin-mindstore \
+OIDC_PROVIDER_NAME=Authelia \
+BRAND_NAME='Debitor' \
+BRAND_COMPANY_NAME='Debitor Inkasso GmbH' \
+BRAND_LOGO_URL='https://res.example.com/branding/logo.png' \
+BRAND_LOGO_DARK_URL='https://res.example.com/branding/logo_dark.svg' \
+MINDSTORE_LOGIN_LINE1='Willkommen im Mindstore.' \
+./mindstore
+```
+
+<details>
+<summary><strong>⚙️ All environment variables (UPPERCASE only, no config files, no secrets in git)</strong></summary>
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `BIND_ADDR` | `127.0.0.1:7230` | HTTP listen address |
+| `MINDSTORE_DB_DIR` | `.` | Database directory (`mindstore.db`) and default key/storage base |
+| `MINDSTORE_DB_BACKUP_DIR` | `<DB_DIR>/backup` | Daily zstd database snapshots |
+| `MINDSTORE_STORE_DIR` | `<DB_DIR>/store` | Content-addressed BLAKE3-512 file store |
+| `MINDSTORE_SESSION_KEY` | derived or persisted `session.key` | HMAC-SHA256 session cookie key (≥32 chars) |
+| `MINDSTORE_REPO` | – | Shown in config metadata for deployments |
+| `BRAND_NAME` | `mindstore` | Product/brand name in HUD and login popover |
+| `BRAND_COMPANY_NAME` | – | Company line under the brand |
+| `BRAND_LOGO_URL` | – | Light brand logo URL (origin added to CSP `img-src`) |
+| `BRAND_LOGO_DARK_URL` | – | Dark brand logo for the login popover |
+| `BRAND_VENDOR_URL` | – | Optional vendor link metadata |
+| `MINDSTORE_LOGIN_LINE1..3` | short defaults | Three login-popover greeting lines |
+| `OIDC_ISSUER` | – | OIDC issuer URL (Authelia) |
+| `OIDC_CLIENT_ID` | – | OIDC client ID |
+| `OIDC_CLIENT_SECRET` | – | OIDC client secret |
+| `OIDC_REDIRECT_URL` | – | Must end in `/api/auth/callback`; HTTPS enables Secure cookies |
+| `OIDC_ADMIN_GROUP` | – | Group claim granting space admin + maintenance |
+| `OIDC_PROVIDER_NAME` | `Authelia` | Provider label shown in UI — never hardcoded |
+| `OPENAPI_AGENT_URL` | – | OpenAI-compatible base URL for ATLAS (ask bar) |
+| `OPENAPI_AGENT_TOKEN` | – | Bearer token for the agent endpoint |
+| `OPENAPI_AGENT_MODEL` | `latest` | Model name sent to the agent |
+| `DEBUG` | `false` | `true` / `1` enables request debug logs |
+
+</details>
+
+## 🔥 Why it slaps
+
+<table>
+<tr><th align="left">✨ Feature</th><th align="left">What it actually does</th></tr>
+<tr><td>🌌 <b>Mission Control canvas</b></td><td>Roots orbit the centre, children burst radially from open nodes, collapsed nodes show up to 12 orbit dots plus a count. Pan, pinch/ctrl-wheel zoom, momentum, curved camera flights, push impulses — all through one 120 Hz spring engine that sleeps completely at rest.</td></tr>
+<tr><td>🔗 <b>Static links to exact expand/collapse state</b></td><td>The URL is the view: <code>/s/{space}/n/{node}?open={id1,id2}</code>. Deep links auto-expand ancestors, the inspector copies the exact link, reload and back/forward restore the same open trail, focus and stage — including toggled roots.</td></tr>
+<tr><td>🔓 <b>Public read, auth-gated write</b></td><td>No login wall. Anonymous visitors pan, zoom, search, open Markdown/PDF/bookmarks, download files, use Atlas and watch live changes. OIDC login is a compact top-right control and only unlocks mutations and presence.</td></tr>
+<tr><td>🧠 <b>Grounded AI — never silent</b></td><td>Optional ATLAS ask bar streams answers grounded in node titles/content. Citations are validated against real node IDs, clicking a chip flies the camera to the source, and suggestions arrive as ghost cards until you accept them through the normal write queue.</td></tr>
+<tr><td>🛰️ <b>Shared realtime stream</b></td><td>One <code>EventSource</code> per browser via Web Locks leader tab + <code>BroadcastChannel</code> fan-out. Snapshot <code>seq</code> seeds <code>?since=</code>, a 1024-event ring replays gaps, older gaps send <code>reset</code>, slow subscribers are evicted, and heartbeats keep proxies open.</td></tr>
+<tr><td>👥 <b>Presence, follow &amp; presenter</b></td><td>Authenticated users get live world-space cursors, selection rings, laser pointer and emoji reactions — throttled at 20 Hz, latest-wins, never stored or replayed. Click an avatar to follow someone; any local input detaches with a hint. Presenter mode shares your camera with followers.</td></tr>
+<tr><td>📝 <b>Content stage</b></td><td>Markdown editor with live preview and an allowlist sanitizer (raw HTML escaped, dangerous URLs dropped), debounced saves + local draft recovery, sandboxed PDF viewer, office/file downloads, bookmark URL editing, inspector with metadata and deep-link copy.</td></tr>
+<tr><td>🗑️ <b>Recoverable trash &amp; undo</b></td><td>Delete moves the whole subtree snapshot (zstd JSON) to <code>trash</code>; blob refcounts stay reserved. Restore validates capacity/depth (with „In Wurzel“ fallback), purge releases refs after 30 days or manually. Undo toasts cover create, rename, move, delete and content.</td></tr>
+<tr><td>🗄️ <b>SQLite WAL + RAM image + group commit</b></td><td>All writes go through one bounded queue and group-commit transaction; reads never touch SQLite — they resolve pointers in a per-space RAM image swapped only after <code>COMMIT</code>. Limits are enforced by schema <code>CHECK</code> constraints, not drift-prone counters.</td></tr>
+<tr><td>🧬 <b>Content-addressed files</b></td><td>BLAKE3-512 digest, two-hex shard layout, stream-to-<code>tmp/</code> + fsync + atomic rename, deduplication by digest. Files are never modified in place and never auto-deleted; scrub only reports damaged/missing/orphans.</td></tr>
+<tr><td>🛡️ <b>Maintenance built in</b></td><td>Daily 00:00 UTC round (or admin button): quiesce writes, integrity check, <code>VACUUM INTO</code> verified copy, zstd snapshot with verify + 0600, rotation (keep 14), expired trash purge, ANALYZE/optimize, file-store scrub.</td></tr>
+<tr><td>♿ <b>Accessible by design</b></td><td>Visually hidden semantic <code>role="tree"</code> mirror, full keyboard navigation and move/reorder alternatives (no drag-only actions), focus traps, <code>aria-live</code> announcements, ≥44 px controls, reduced-motion/reduced-transparency support, German UI.</td></tr>
+<tr><td>🎭 <b>Crew sidekicks</b></td><td>NOVA (connection/save/system), ORBIT (empty state/minimap → Atlas) and ATLAS (ask bar) are tiny embedded SVG sprites — ≤48 px, transform/opacity idle only, static under reduced motion, toggleable in the HUD.</td></tr>
+<tr><td>🎚️ <b>Rendering tiers</b></td><td>Auto starts in Lite and promotes to Balanced only after sustained p95 frame ≤18 ms; downgrades immediately on slow frames; Cinematic is explicit opt-in. Card budgets 150/300/600, DPR caps 1.0/1.25/2.0, semantic zoom to dots under 0.45 scale.</td></tr>
+</table>
+
+## 🧭 How a write flows
+
+```mermaid
+graph LR
+    A[Browser action<br/>or keyboard] --> B{Session + CSRF?}
+    B -- no --> L[Login popover<br/>view + draft kept]
+    B -- yes --> Q[Optimistic pending node<br/>central write queue]
+    Q --> W[Writer goroutine<br/>group commit ≤500 / 50ms]
+    W --> DB[(SQLite WAL<br/>BEGIN IMMEDIATE · CHECKs)]
+    DB --> IMG[RAM image swap<br/>after COMMIT]
+    IMG --> HUB[Per-space SSE hub<br/>seq + 1024 ring]
+    HUB --> T1[EventSource leader tab]
+    T1 --> BC[BroadcastChannel fan-out]
+    BC --> T2[All tabs reconcile]
+```
+
+## 🗂️ What's inside
+
+```
+cmd/mindstore/       entry point: env config → store → auth → hubs → HTTP → graceful shutdown
+internal/store/      CGO-free SQLite WAL, migrations, RAM images, write queue, ops, trash, maintenance
+internal/filestore/  BLAKE3-512 content-addressed object store + scrub
+internal/realtime/   per-space seq/ring/hub, SSE frames, presence, slow-subscriber eviction
+internal/auth/       OIDC auth-code + PKCE, single-use state, 21-day signed cookie sessions
+internal/agent/      OpenAI-compatible client, citation validation, ghost suggestion parsing
+internal/server/     REST API, SSE handler, CSRF/origin gate, CSP, admin, embedded assets
+internal/webui/      embedded HTML/CSS/ES modules + crew sprites + asset/sanitizer tests
+assets/              hero.svg and portal screenshot for this README
+```
+
+### 🗺️ API
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/healthz`, `/api/v1/config` | – | Liveness/version, public brand/login/agent config + auth hint |
+| `GET` | `/api/auth/login`, `/api/auth/callback`, `/api/auth/me` | – | OIDC flow, session probe |
+| `POST` | `/api/auth/logout` | session + CSRF | Revoke session, drop presence |
+| `GET` | `/api/v1/spaces` | – | List spaces with counts |
+| `POST`/`PATCH` | `/api/v1/spaces`, `/api/v1/spaces/{space}` | admin + CSRF | Create / rename space |
+| `GET` | `/api/v1/s/{space}` | – | Snapshot: gzip NDJSON stream (default) or JSON with `Accept: application/json` |
+| `GET` | `/api/v1/s/{space}/events?since={seq}` | – (presence authed) | SSE hot stream with `Last-Event-ID` |
+| `GET` | `/api/v1/s/{space}/search?q=&kind=&creator=&from=&to=` | – | Title/subtitle/content/URL search with filters |
+| `GET` | `/api/v1/s/{space}/nodes/{node}` | – | Node + ancestor trail |
+| `GET` | `/api/v1/s/{space}/nodes/{node}/content` | – | Sanitized content download/inline (PDF sandboxed) |
+| `POST` | `/api/v1/s/{space}/nodes` | session + CSRF | Create node (plain, bookmark URL, markdown/text) |
+| `PATCH` | `/api/v1/s/{space}/nodes/{node}` | session + CSRF | Update title/subtitle/bookmark URL/markdown |
+| `PUT` | `/api/v1/s/{space}/nodes/{node}/content` | session + CSRF | Replace content (JSON markdown, raw text, multipart file) |
+| `POST` | `/api/v1/s/{space}/nodes/{node}/move` | session + CSRF | Move/reorder node, cycle/depth/capacity checked |
+| `DELETE` | `/api/v1/s/{space}/nodes/{node}` | session + CSRF | Soft delete subtree to trash |
+| `POST` | `/api/v1/s/{space}/upload` | session + CSRF | Multipart file/url/text upload with dedupe |
+| `GET`/`DELETE` | `/api/v1/s/{space}/trash` | read / session | List trash, empty trash |
+| `POST`/`DELETE` | `/api/v1/s/{space}/trash/{trash}/restore`, `/trash/{trash}` | session + CSRF | Restore (optional target parent) / purge |
+| `POST`/`DELETE` | `/api/v1/s/{space}/presence` | session + CSRF | Ephemeral cursor/selection/laser/reaction, 20 Hz limit |
+| `POST` | `/api/v1/s/{space}/ask` | – | Streamed ATLAS answer (NDJSON chunks + citations + suggestions) |
+| `GET`/`POST` | `/api/v1/admin/status`, `/api/v1/admin/maintenance` | admin | System statistics, manual maintenance round |
+
+Mutating requests require the session cookie **and** header `X-Mindstore-CSRF: 1` (plus same-origin
+`Origin`/`Referer` when present). Anonymous or expired writes return `401 {"error":"login_required"}`.
+
+### ⌨️ Keyboard & deep links
+
+| Key | Action |
+| --- | --- |
+| `Ctrl/⌘ K` | Command palette: instant search + filters (kind/creator/date) + actions |
+| Arrows | Move focus between siblings/children/parent; `→` expands a closed node |
+| `Enter` / `Esc` / `Backspace` | Open stage / step back / zoom out |
+| `N` or double-click empty space | Spawn draft card, type title, `Enter` saves, `Esc` cancels |
+| `+` / `-` / `0` | Zoom in / out / fit overview |
+| `Alt+←/→` | Reorder focused node among siblings |
+| `Alt+↑` | Move focused node up one level |
+| `Alt+↓` | Move focused node under next sibling |
+| `?` | Open palette |
+
+URL shape: `/s/{space}/n/{node}?open=<comma-separated node ids>`. The `open` parameter is the
+exact expand/collapse state — copy it from the inspector to share a static view of collapsed
+or expanded roots.
+
+## 🧰 Storage, under the hood
+
+```
+reader RAM image (per space)  ◀── swapped only after COMMIT ──┐
+       ▲                                                       │
+       │ lock-free pointer reads                               │
+   HTTP / SSE                                          Writer goroutine
+                                                             │
+  enqueue(Op) ──▶ bounded channel (65536) ──▶ BEGIN IMMEDIATE · apply ≤500 · COMMIT
+                                                             │
+                                                   SQLite WAL (synchronous=FULL)
+```
+
+- **Limits in the schema**: `child_count CHECK (0..255)`, `depth CHECK (1..255)`, root count
+  checked inside the writer transaction, unique sibling positions per space. Position `0` is a
+  writer-internal parking slot used while shifting siblings; committed state is always gapless `1..n`.
+- **Batch failure isolation**: a failed batch rolls back as a whole, then each op replays in its
+  own transaction so one invalid operation fails alone with its own error.
+- **Trash payloads** are zstd-compressed JSON snapshots of the subtree + bookmarks; blob refs stay
+  reserved until purge. **Backups** are database-only zstd snapshots (restore: stop service,
+  decompress over `mindstore.db`, delete `-wal`/`-shm`, start).
+- **Security**: strict self-only CSP (configured brand logo origins only), sanitized Markdown,
+  sandboxed PDFs/iframes, `noopener noreferrer` bookmarks, auth-gated uploads, CSRF/origin checks,
+  single-use OIDC state + nonce/PKCE, HMAC-signed HttpOnly SameSite=Lax cookies.
+
+## 🧪 Testing
+
+```bash
+make check       # gofmt -l · go vet · go mod tidy -diff
+make build       # CGO_ENABLED=0 static binary with version ldflags
+make test        # short parallel suite, bounded by Go + outer timeout
+make test-full   # full suite
+make test-race   # whole suite under the race detector
+```
+
+Coverage includes: schema/migrations, RAM image coherence, group commit + failed-batch replay,
+255/255/255 limits, move/reorder/cycle/depth, trash/restore/purge refcounts, extension/maintenance
+backup+rotation+scrub, filestore dedupe/corruption, SSE ring/gap/eviction/presence replay, OIDC
+mock IdP end-to-end, signed cookie tamper/expiry/revocation, full HTTP API lifecycle (CSRF, 401/403,
+snapshot NDJSON/JSON negotiation, uploads, search, trash), agent streaming with validated citations,
+and embedded WebUI asset budgets + Markdown sanitizer via Node.
+
+## ⚠️ Honest limits
+
+- **Single writer goroutine.** Writes serialize by design; the fsync/group-commit amortization keeps
+  it fast for collaborative editing, not bulk ingestion.
+- **OIDC is required to write.** Without a reachable provider the app still serves all public reads
+  and shows a clear „Anmelden derzeit nicht verfügbar“ state; there is no local password store.
+- **Presence is ephemeral.** Cursors, lasers and reactions are never persisted or replayed and need
+  an authenticated SSE connection.
+- **AI is optional.** Without `OPENAPI_AGENT_URL` the Ask bar and ATLAS hide gracefully; full-text
+  search still works over titles, subtitles, Markdown and bookmark URLs.
+- **Files are never garbage-collected automatically.** Purging trash releases blob rows; orphaned
+  files remain on disk and are reported by the maintenance scrub.
+
+## 📄 License
+
+Internal corporate project. Bundled dependencies keep their licenses:
+`modernc.org/sqlite` (BSD-3-Clause), `github.com/zeebo/blake3` (Apache-2.0),
+`github.com/klauspost/compress` (BSD-3-Clause), `github.com/google/uuid` (BSD-3-Clause),
+`github.com/coreos/go-oidc/v3` (Apache-2.0), `golang.org/x/oauth2` (BSD-3-Clause) — all CGO-free,
+all static-binary friendly.
+
+---
+
+<p align="center"><sub>Built with ☕, a 120 Hz spring engine and zero JavaScript dependencies.</sub></p>

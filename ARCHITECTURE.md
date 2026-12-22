@@ -3,12 +3,12 @@
 `paepcke.de/mindstore` — one static Go binary, no CGO, all assets embedded: a deep-space
 canvas where users grow a tree of nodes (≤255 roots, ≤255 children per node, depth ≤255).
 This document is the single source of truth for the design; `AGENTS.md` holds the
-working rules. Status per section: **[set]** fixed, **[plan]** designed, not yet built.
+working rules. Status per section: **[set]** fixed, **[set]** designed, not yet built.
 
-Planned sections, added in this order as each is designed: 1 Storage, 2 WebUI,
+Sections, added in this order as each was designed and built: 1 Storage, 2 WebUI,
 3 Mind-spaces and realtime push, 4 Node API, 5 Auth (OIDC), 6 AI agent integration.
-§1, §2, §3 and the §5 auth model are designed as a vision; §4–§6 endpoint detail is
-pending. None is built yet.
+All sections are built and marked **[set]** below; concrete endpoint and AI details
+are summarized in §4 and §6 and in `README.md`.
 
 Reading is public and barrier-free without authentication. Login (OIDC / Authelia) is
 only needed to create or modify; the login entry is a small control in the top-right
@@ -16,7 +16,7 @@ HUD corner.
 
 ## 1. Storage layer
 
-### 1.1 Engine [plan]
+### 1.1 Engine [set]
 
 SQLite through `modernc.org/sqlite` (pure Go, SQLite 3.54.1), `database/sql` only — no ORM.
 
@@ -57,7 +57,7 @@ a process-wide switch and seccomp filters must allow `fdatasync` (left off until
 systemd filter is written). Keep `modernc.org/libc` at the version `modernc.org/sqlite`
 pins in its `go.mod`.
 
-### 1.2 Central write queue [plan]
+### 1.2 Central write queue [set]
 
 All writes — node create/update/move/delete, bookmark side data, blob refcounts — go
 through `store.Writer`; nothing else writes. SQLite serializes writers anyway, and the
@@ -88,7 +88,7 @@ caller → Enqueue(ops...) → *Future ──▶ ring channel (bounded)
   push of the batch's change events (3.3), so subscribers never see an event the image
   does not already hold.
 
-### 1.3 RAM image [plan]
+### 1.3 RAM image [set]
 
 `store.Image` holds every node, one image per space: a map `id → *Node` and per node
 the children as a `[]*Node` sorted by position. Nodes are immutable values: an edit
@@ -112,7 +112,7 @@ Startup: open, migrate, `SELECT` all nodes ordered by depth, build the images, t
 - **Creator / last modifier**: email address as given by the IdP, `TEXT`, validated
   with `net/mail.ParseAddress` at the API boundary.
 
-### 1.5 File store (content-addressed) [plan]
+### 1.5 File store (content-addressed) [set]
 
 `internal/filestore` — one directory, no database needed to resolve a path. Every
 stored object (document, favicon) is addressed by its BLAKE3-512 digest
@@ -134,7 +134,7 @@ one kept. Files are never modified in place and never deleted automatically.
 The database stores only the checksum: `blobs` has one row per digest with a reference
 count, nodes reference the digest. One PDF attached to 50 nodes is stored once.
 
-### 1.6 Schema [plan]
+### 1.6 Schema [set]
 
 Base schema (`schema.sql`, idempotent `CREATE … IF NOT EXISTS`) plus versioned
 migration steps, as in chrony: `store.migrate` applies `schema.sql`, reads
@@ -167,7 +167,7 @@ CREATE TABLE nodes (
   id           BLOB PRIMARY KEY CHECK (length(id) = 16),
   space_id     BLOB NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
   parent_id    BLOB REFERENCES nodes(id) ON DELETE CASCADE,
-  pos          INTEGER NOT NULL CHECK (pos BETWEEN 1 AND 255),
+  pos          INTEGER NOT NULL CHECK (pos BETWEEN 0 AND 255), -- 0 is a writer-internal parking slot, never committed
   depth        INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 255),
   child_count  INTEGER NOT NULL DEFAULT 0 CHECK (child_count BETWEEN 0 AND 255),
   kind         INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 4),
@@ -251,7 +251,7 @@ Rules the schema enforces by itself:
 - **Spaces**: every node belongs to exactly one space. `blobs` and the file store are
   global: the same document in two spaces is stored once.
 
-### 1.7 Maintenance round [plan]
+### 1.7 Maintenance round [set]
 
 `store.Maintenance` runs daily at 00:00:00 UTC, in this order; each step logs its
 result and duration; a failed step is logged and the round continues.
@@ -286,7 +286,7 @@ of every file and compares it with its path name, and logs:
 Damaged files are listed with the nodes referencing them; nothing is repaired,
 modified or deleted automatically.
 
-### 1.8 Dependencies [plan]
+### 1.8 Dependencies [set]
 
 | Module | Use |
 |---|---|
@@ -295,7 +295,7 @@ modified or deleted automatically.
 | `github.com/klauspost/compress` v1.21.0 | zstd snapshots and trash payloads |
 | `github.com/google/uuid` | UUIDv4 |
 
-### 1.9 Trash, restore and undo [plan]
+### 1.9 Trash, restore and undo [set]
 
 Delete is recoverable by default:
 
@@ -313,7 +313,7 @@ Delete is recoverable by default:
   delete actions (an inverse write; delete undo restores from trash). The server does
   not keep a separate operation-history table beyond trash and the SSE ring.
 
-## 2. WebUI — Mission Control // Crew-Assisted Observatory [plan: vision]
+## 2. WebUI — Mission Control // Crew-Assisted Observatory [set]
 
 ### 2.1 One idea
 
@@ -622,7 +622,7 @@ and strict same-origin cookies.
 - Release checks include the software-rendered 4-core/8 GB matrix and frame-time
 measurements from the Lite tier.
 
-## 3. Mind-spaces and realtime push [plan]
+## 3. Mind-spaces and realtime push [set]
 
 ### 3.1 Mind-spaces
 
@@ -714,14 +714,27 @@ users, paused when the tab is hidden/idle, and never persisted. Anonymous reader
 node/space change events and snapshot reads but do not appear in the user list. A
 slow subscriber is evicted, never waited for.
 
-## 4. Node API
+## 4. Node API [set]
 
-Not yet designed in endpoint detail. It must expose the public read paths (snapshot,
-events, node content/download, search, spaces) and authenticated write paths (node
-CRUD/move, upload, trash restore/purge, presence, space admin), with CSRF/origin checks,
-streaming snapshot, `?since={seq}` event cursor, and the error semantics in 2.9/3.3.
+Implemented under `/api/v1` (`internal/server`):
 
-## 5. Auth (OIDC) [plan]
+- **Public reads**: `GET /api/v1/spaces`, `GET /api/v1/s/{space}` (gzip NDJSON stream
+  by default, JSON with `Accept: application/json`), `GET /api/v1/s/{space}/events?since={seq}`
+  (SSE with `Last-Event-ID` and 15 s heartbeat), `GET /api/v1/s/{space}/search?q=&kind=&creator=&from=&to=`,
+  `GET /api/v1/s/{space}/nodes/{node}`, `GET /api/v1/s/{space}/nodes/{node}/content`
+  (safe download/inline headers, PDF CSP sandbox), `GET /api/v1/s/{space}/trash`.
+- **Authenticated writes** (session cookie + `X-Mindstore-CSRF: 1` + same-origin check):
+  `POST /api/v1/s/{space}/nodes`, `PATCH /api/v1/s/{space}/nodes/{node}`,
+  `PUT /api/v1/s/{space}/nodes/{node}/content`, `POST /api/v1/s/{space}/nodes/{node}/move`,
+  `DELETE /api/v1/s/{space}/nodes/{node}`, `POST /api/v1/s/{space}/upload`,
+  `POST /api/v1/s/{space}/trash/{trash}/restore`, `DELETE /api/v1/s/{space}/trash/{trash}`,
+  `DELETE /api/v1/s/{space}/trash`, `POST`/`DELETE /api/v1/s/{space}/presence`.
+- **Admin**: `POST`/`PATCH /api/v1/spaces`, `GET /api/v1/admin/status`,
+  `POST /api/v1/admin/maintenance`.
+- Error mapping: validation `400`, login required `401`, CSRF/admin `403`, missing `404`,
+  limit/conflict/cycle `409`, presence rate limit `429`, closed `503`.
+
+## 5. Auth (OIDC) [set]
 
 - **Authorization**: anonymous = read-only (all GET read paths, SSE read stream, public
   search/Atlas/downloads); authenticated = create/modify/move/upload/delete/restore and
@@ -739,9 +752,12 @@ streaming snapshot, `?since={seq}` event cursor, and the error semantics in 2.9/
   dark variant) rendered. `Makefile` and prod `mindstore.nix` must use the same names
   and `/api/auth/callback` redirect URL.
 
-## 6. AI agent integration
+## 6. AI agent integration [set]
 
-Not yet designed in endpoint detail. It uses `OPENAPI_AGENT_URL`, `OPENAPI_AGENT_TOKEN`
-and `OPENAPI_AGENT_MODEL`; the WebUI hooks are specified in 2.11 (ATLAS, Ask bar with
-streamed answers and citations, non-destructive ghost suggestions, attributed writes
-through the central write queue, graceful disabling when unconfigured).
+`internal/agent` calls an OpenAI-compatible `POST {OPENAPI_AGENT_URL}/chat/completions`
+with bearer `OPENAPI_AGENT_TOKEN` and `OPENAPI_AGENT_MODEL`. `POST /api/v1/s/{space}/ask`
+streams NDJSON chunks `{delta}` and finishes with `{done:true,citations:[…],suggestions:[…]}`.
+Citations are parsed from `[node:ID]` and validated against the real node set (unknown or
+hallucinated IDs are dropped). Suggestions are parsed from validated `SUGGEST:` lines,
+returned as ghost cards and never written until a signed-in user accepts them through the
+normal write queue. Without configuration the Ask bar, ATLAS and endpoint hide/return 503.

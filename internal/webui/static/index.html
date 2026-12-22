@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="mindstore — Mission Control Mindspace">
+  <title>mindstore — Mission Control</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#scene">Zum Mindspace springen</a>
+  <div id="app" class="app">
+    <div class="backdrop" aria-hidden="true"></div>
+    <div class="backdrop-grid" aria-hidden="true"></div>
+    <div class="backdrop-grain" aria-hidden="true"></div>
+
+    <header class="hud-top glass-lite" role="banner">
+      <div class="brand">
+        <img id="brand-logo" class="brand-logo" alt="" hidden>
+        <span id="brand-fallback" class="brand-mark" aria-hidden="true">◈</span>
+        <div class="brand-text">
+          <strong id="brand-name">mindstore</strong>
+          <small><span id="brand-company"></span> <span id="version-label" class="version-label"></span></small>
+        </div>
+      </div>
+      <nav class="space-nav" aria-label="Mindspace-Navigation">
+        <select id="space-select" class="space-select" aria-label="Mindspace wählen"></select>
+        <div id="trail" class="trail" aria-label="Pfad"></div>
+      </nav>
+      <div class="hud-actions">
+        <button id="btn-search" class="btn ghost" type="button" title="Suche und Befehle (Strg+K)" aria-label="Suche und Befehle öffnen">Suche <kbd>Ctrl K</kbd></button>
+        <button id="btn-atlas" class="btn ghost" type="button" title="Atlas öffnen">Atlas</button>
+        <button id="btn-ask" class="btn ghost" type="button" hidden title="Frag den Mindspace">Fragen</button>
+        <button id="btn-trash" class="btn ghost" type="button" title="Papierkorb">Papierkorb <span id="trash-count" class="badge" hidden></span></button>
+        <button id="btn-crew" class="btn ghost" type="button" aria-pressed="true" title="Crew ein- oder ausblenden">Crew</button>
+        <button id="btn-tier" class="btn ghost" type="button" title="Render-Qualität">Auto</button>
+        <div id="auth-corner" class="auth-corner"></div>
+      </div>
+    </header>
+
+    <main id="scene" class="scene" tabindex="0" role="application" aria-label="Mindspace-Karte" aria-describedby="scene-summary">
+      <canvas id="edges" class="edges" aria-hidden="true"></canvas>
+      <div id="world" class="world"></div>
+      <div id="presence-layer" class="presence-layer" aria-hidden="true"></div>
+      <div id="draft-layer" class="draft-layer"></div>
+      <div id="scene-vignette" class="vignette" aria-hidden="true"></div>
+      <div id="empty-state" class="empty-state" hidden>
+        <button id="empty-orbit" class="crew-btn crew-orbit" type="button" aria-label="ORBIT öffnet den Atlas">
+          <img src="/assets/crew/orbit.svg" alt="" width="48" height="48" loading="lazy">
+        </button>
+        <div class="ghost-node" aria-hidden="true"><span>+</span></div>
+        <p class="empty-hint">Doppelklick, um den ersten Knoten zu schaffen.</p>
+        <p class="empty-readonly" id="empty-readonly" hidden>Lesen ist für alle offen. Zum Erstellen bitte anmelden.</p>
+      </div>
+    </main>
+
+    <p id="scene-summary" class="sr-only">Interaktive Karte des Mindspaces. Pfeiltasten bewegen den Fokus, Enter öffnet, Escape geht zurück, N erstellt einen Knoten.</p>
+    <div id="aria-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+    <nav id="semantic-tree" class="sr-only" role="tree" aria-label="Semantischer Baum"></nav>
+
+    <aside id="stage" class="stage glass-lite" aria-label="Knoteninhalt" hidden>
+      <div class="stage-head">
+        <div id="stage-kind" class="stage-kind"></div>
+        <div class="stage-title-wrap">
+          <input id="stage-title" class="stage-title" type="text" maxlength="256" aria-label="Titel" readonly>
+          <input id="stage-subtitle" class="stage-subtitle" type="text" maxlength="1024" aria-label="Untertitel" placeholder="Untertitel (optional)" readonly>
+        </div>
+        <button id="stage-close" class="icon-btn" type="button" aria-label="Inhalt schließen">✕</button>
+      </div>
+      <div class="stage-tabs" role="tablist" aria-label="Inhaltsansichten">
+        <button id="tab-content" class="tab active" type="button" role="tab" aria-selected="true">Inhalt</button>
+        <button id="tab-inspector" class="tab" type="button" role="tab" aria-selected="false">Details</button>
+      </div>
+      <div id="stage-body" class="stage-body"></div>
+      <div id="stage-children" class="stage-children"></div>
+      <div class="stage-foot">
+        <button id="stage-back" class="btn ghost" type="button">Zurück</button>
+        <div class="stage-foot-right">
+          <button id="stage-copy" class="btn ghost" type="button">Tieflink kopieren</button>
+          <button id="stage-delete" class="btn danger" type="button">Löschen</button>
+        </div>
+      </div>
+    </aside>
+
+    <div id="minimap-wrap" class="minimap-wrap glass-lite">
+      <div class="minimap-head">
+        <span class="minimap-title">Übersicht</span>
+        <button id="minimap-orbit" class="crew-btn crew-orbit mini" type="button" aria-label="ORBIT öffnet den Atlas" title="ORBIT — Atlas öffnen">
+          <img src="/assets/crew/orbit.svg" alt="" width="30" height="30" loading="lazy">
+        </button>
+      </div>
+      <canvas id="minimap" width="180" height="120" aria-label="Minikarte" role="img"></canvas>
+      <div id="online" class="online" aria-label="Online-Nutzer"></div>
+    </div>
+
+    <div id="crew-layer" class="crew-layer">
+      <button id="crew-nova" class="crew-btn crew-nova" type="button" aria-label="NOVA — Systemstatus öffnen">
+        <img src="/assets/crew/nova.svg" alt="" width="40" height="40" loading="lazy">
+        <span id="nova-status" class="crew-caption">Bereit</span>
+      </button>
+      <button id="crew-atlas" class="crew-btn crew-atlas" type="button" aria-label="ATLAS — Mindspace fragen" hidden>
+        <img src="/assets/crew/atlas.svg" alt="" width="40" height="40" loading="lazy">
+      </button>
+    </div>
+
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+    <div id="reaction-layer" class="reaction-layer" aria-hidden="true"></div>
+
+    <div id="login-popover" class="popover glass-lite" role="dialog" aria-labelledby="login-title" hidden>
+      <div class="login-head">
+        <img id="login-logo" class="login-logo" alt="" hidden>
+        <div>
+          <h2 id="login-title">Willkommen bei <span id="login-brand">mindstore</span></h2>
+          <p class="login-sub">Lesen ist offen. Anmelden schaltet Bearbeiten frei.</p>
+        </div>
+      </div>
+      <p id="login-line1" class="login-line"></p>
+      <p id="login-line2" class="login-line"></p>
+      <p id="login-line3" class="login-line"></p>
+      <p id="login-readonly" class="login-hint">Anonym kannst du alles lesen, suchen und dem Geschehen folgen.</p>
+      <div class="login-actions">
+        <a id="login-btn" class="btn primary" href="/api/auth/login">Anmelden</a>
+        <button id="login-close" class="btn ghost" type="button">Weiter lesen</button>
+      </div>
+      <p id="login-unavailable" class="login-warn" hidden>Der Anmeldedienst ist derzeit nicht erreichbar.</p>
+    </div>
+
+    <div id="user-menu" class="popover glass-lite" role="menu" hidden></div>
+
+    <div id="system-popover" class="popover glass-lite" role="dialog" aria-label="Systemstatus" hidden></div>
+
+    <div id="palette" class="overlay" role="dialog" aria-modal="true" aria-label="Befehlspalette" hidden>
+      <div class="palette-box glass-lite">
+        <div class="palette-search">
+          <input id="palette-input" class="palette-input" type="search" placeholder="Knoten suchen oder Befehl eingeben …" aria-label="Suche" autocomplete="off">
+          <kbd>Esc</kbd>
+        </div>
+        <div class="palette-filters">
+          <select id="palette-kind" aria-label="Nach Typ filtern">
+            <option value="">Alle Typen</option>
+            <option value="0">Knoten</option>
+            <option value="1">Lesezeichen</option>
+            <option value="2">Markdown</option>
+            <option value="3">PDF</option>
+            <option value="4">Office-Dokument</option>
+          </select>
+          <input id="palette-creator" type="text" placeholder="Ersteller" aria-label="Nach Ersteller filtern">
+          <input id="palette-from" type="date" aria-label="Von Datum">
+          <input id="palette-to" type="date" aria-label="Bis Datum">
+        </div>
+        <div id="palette-results" class="palette-results" role="listbox" aria-label="Suchergebnisse"></div>
+        <div class="palette-foot"><span>↑↓ navigieren</span><span>Enter öffnen</span><span>Strg+K schließen</span></div>
+      </div>
+    </div>
+
+    <div id="atlas" class="overlay" role="dialog" aria-modal="true" aria-label="Atlas" hidden>
+      <div class="atlas-box glass-lite">
+        <div class="panel-head">
+          <h2>Atlas</h2>
+          <input id="atlas-search" type="search" placeholder="Im Atlas hervorheben …" aria-label="Atlas-Suche">
+          <button id="atlas-close" class="icon-btn" type="button" aria-label="Atlas schließen">✕</button>
+        </div>
+        <div class="atlas-body">
+          <canvas id="atlas-canvas" class="atlas-canvas" aria-label="Atlas-Übersicht"></canvas>
+          <div id="atlas-list" class="atlas-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="trash-panel" class="overlay" role="dialog" aria-modal="true" aria-label="Papierkorb" hidden>
+      <div class="panel-box glass-lite">
+        <div class="panel-head">
+          <h2>Papierkorb</h2>
+          <button id="trash-close" class="icon-btn" type="button" aria-label="Papierkorb schließen">✕</button>
+        </div>
+        <div id="trash-list" class="panel-body"></div>
+        <div class="panel-foot">
+          <button id="trash-empty" class="btn danger" type="button">Papierkorb leeren</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="ask-panel" class="overlay" role="dialog" aria-modal="true" aria-label="Mindspace fragen" hidden>
+      <div class="panel-box glass-lite ask-box">
+        <div class="panel-head">
+          <h2>Frag den Mindspace</h2>
+          <button id="ask-close" class="icon-btn" type="button" aria-label="Fragen schließen">✕</button>
+        </div>
+        <div id="ask-log" class="panel-body ask-log"></div>
+        <div id="ask-suggestions" class="ask-suggestions"></div>
+        <form id="ask-form" class="ask-form">
+          <input id="ask-input" type="text" placeholder="Was möchtest du über diesen Mindspace wissen?" aria-label="Frage" autocomplete="off">
+          <button class="btn primary" type="submit">Fragen</button>
+        </form>
+      </div>
+    </div>
+
+    <div id="admin-panel" class="overlay" role="dialog" aria-modal="true" aria-label="Systemstatus" hidden>
+      <div class="panel-box glass-lite">
+        <div class="panel-head">
+          <h2>Systemstatus</h2>
+          <button id="admin-close" class="icon-btn" type="button" aria-label="Systemstatus schließen">✕</button>
+        </div>
+        <div id="admin-body" class="panel-body"></div>
+        <div class="panel-foot">
+          <button id="admin-maintenance" class="btn primary" type="button">Wartung jetzt starten</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="confirm-dialog" class="overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+      <div class="panel-box glass-lite confirm-box">
+        <h2 id="confirm-title">Bestätigen</h2>
+        <p id="confirm-text"></p>
+        <div class="panel-foot">
+          <button id="confirm-cancel" class="btn ghost" type="button">Abbrechen</button>
+          <button id="confirm-ok" class="btn danger" type="button">Löschen</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <noscript>mindstore benötigt JavaScript für den Mindspace.</noscript>
+</body>
+</html>

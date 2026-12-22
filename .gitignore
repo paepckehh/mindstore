@@ -1,0 +1,6 @@
+/mindstore
+/mindstore.db*
+/backup/
+/store/
+*.tmp
+.crush/

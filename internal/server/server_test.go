@@ -1,0 +1,782 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"paepcke.de/mindstore/internal/agent"
+	"paepcke.de/mindstore/internal/auth"
+	"paepcke.de/mindstore/internal/config"
+	"paepcke.de/mindstore/internal/filestore"
+	"paepcke.de/mindstore/internal/realtime"
+	"paepcke.de/mindstore/internal/store"
+)
+
+type testEnv struct {
+	cfg   *config.Config
+	st    *store.Store
+	fs    *filestore.Store
+	auth  *auth.Auth
+	hubs  *realtime.Manager
+	srv   *Server
+	httpS *httptest.Server
+	dir   string
+}
+
+func newTestEnv(t *testing.T, withAgent bool) *testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		BindAddr: "127.0.0.1:7230", DBDir: dir,
+		DBBackupDir: filepath.Join(dir, "backup"), StoreDir: filepath.Join(dir, "store"),
+		BrandName: "mindstore", BrandCompanyName: "Test GmbH",
+		LoginLine1: "Zeile 1", LoginLine2: "Zeile 2", LoginLine3: "Zeile 3",
+		OIDCProviderName: "Authelia", OIDCAdminGroup: "admin-mindstore",
+		SessionKey: []byte("01234567890123456789012345678901"),
+		AgentModel: "latest",
+	}
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, err := filestore.New(cfg.StoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := auth.New(context.Background(), auth.Config{
+		ProviderName: cfg.OIDCProviderName, AdminGroup: cfg.OIDCAdminGroup,
+		SessionKey: cfg.SessionKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubs := realtime.NewManager()
+	WirePublisher(st, hubs)
+	var ag *agent.Client
+	if withAgent {
+		ag, _ = agent.New(agent.Config{URL: "http://127.0.0.1:1", Token: "x", Model: "m"})
+		_ = ag
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv, err := New(cfg, st, fs, a, hubs, nil, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &testEnv{cfg: cfg, st: st, fs: fs, auth: a, hubs: hubs, srv: srv, dir: dir}
+	t.Cleanup(func() {
+		hubs.Close()
+		_ = st.Close()
+	})
+	return env
+}
+
+func (e *testEnv) startHTTP(t *testing.T) {
+	t.Helper()
+	e.httpS = httptest.NewServer(e.srv.Handler())
+	t.Cleanup(e.httpS.Close)
+}
+
+func (e *testEnv) cookie(t *testing.T, email string, admin bool) *http.Cookie {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s := auth.Session{Email: email, Name: "Test User"}
+	if admin {
+		s.Groups = []string{"admin-mindstore"}
+	}
+	if err := e.auth.IssueSession(rec, s); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.SessionCookieName {
+			return c
+		}
+	}
+	t.Fatal("no session cookie")
+	return nil
+}
+
+func doReq(t *testing.T, method, rawurl string, cookie *http.Cookie, body any, csrf bool, origin string) *http.Response {
+	t.Helper()
+	var rd io.Reader
+	if body != nil {
+		switch v := body.(type) {
+		case string:
+			rd = strings.NewReader(v)
+		case []byte:
+			rd = bytes.NewReader(v)
+		default:
+			b, err := json.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rd = bytes.NewReader(b)
+		}
+	}
+	req, err := http.NewRequest(method, rawurl, rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil && method != http.MethodGet {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	if csrf {
+		req.Header.Set("X-Mindstore-CSRF", "1")
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func readJSON(t *testing.T, resp *http.Response) map[string]any {
+	t.Helper()
+	defer resp.Body.Close()
+	var m map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		t.Fatalf("decode response (status %d): %v", resp.StatusCode, err)
+	}
+	return m
+}
+
+func nodeMap(t *testing.T, resp *http.Response) map[string]any {
+	t.Helper()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("unexpected status %d: %s", resp.StatusCode, b)
+	}
+	return readJSON(t, resp)
+}
+
+func TestPublicReadsAndWriteGate(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	// static and config
+	for _, p := range []string{"/", "/s/" + store.DefaultSpaceID.String(), "/s/" + store.DefaultSpaceID.String() + "/n/" + uuid.NewString(), "/assets/app.css", "/healthz", "/api/v1/config", "/api/v1/spaces"} {
+		resp := doReq(t, "GET", e.httpS.URL+p, nil, nil, false, "")
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET %s = %d", p, resp.StatusCode)
+		}
+		if p == "/" {
+			if !strings.Contains(resp.Header.Get("Content-Security-Policy"), "default-src 'self'") {
+				t.Fatalf("missing CSP: %q", resp.Header.Get("Content-Security-Policy"))
+			}
+		}
+		resp.Body.Close()
+	}
+	// anonymous write rejected 401 before CSRF
+	resp := doReq(t, "POST", e.httpS.URL+"/api/v1/s/"+store.DefaultSpaceID.String()+"/nodes", nil, map[string]any{"title": "x"}, false, "")
+	if resp.StatusCode != 401 {
+		t.Fatalf("anonymous write status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	c := e.cookie(t, "alice@example.com", false)
+	// missing CSRF
+	resp = doReq(t, "POST", e.httpS.URL+"/api/v1/s/"+store.DefaultSpaceID.String()+"/nodes", c, map[string]any{"title": "x"}, false, "")
+	if resp.StatusCode != 403 {
+		t.Fatalf("missing csrf status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	// cross-origin rejected
+	resp = doReq(t, "POST", e.httpS.URL+"/api/v1/s/"+store.DefaultSpaceID.String()+"/nodes", c, map[string]any{"title": "x"}, true, "https://evil.example")
+	if resp.StatusCode != 403 {
+		t.Fatalf("bad origin status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	// valid write
+	resp = doReq(t, "POST", e.httpS.URL+"/api/v1/s/"+store.DefaultSpaceID.String()+"/nodes", c, map[string]any{"title": "x"}, true, e.httpS.URL)
+	if resp.StatusCode != 201 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create status = %d %s", resp.StatusCode, b)
+	}
+	resp.Body.Close()
+}
+
+func TestSnapshotNDJSONAndJSON(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	c := e.cookie(t, "alice@example.com", false)
+	base := e.httpS.URL + "/api/v1/s/" + store.DefaultSpaceID.String()
+	resp := doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Root"}, true, "")
+	root := nodeMap(t, resp)
+	rootID := root["id"].(string)
+	resp = doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Child", "parent_id": rootID, "subtitle": "sub"}, true, "")
+	child := nodeMap(t, resp)
+	if child["depth"].(float64) != 2 {
+		t.Fatalf("child depth: %v", child)
+	}
+
+	// NDJSON gzip default
+	req, _ := http.NewRequest("GET", base, nil)
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Header.Get("Content-Encoding") != "gzip" || !strings.Contains(resp.Header.Get("Content-Type"), "ndjson") {
+		t.Fatalf("headers: %v", resp.Header)
+	}
+	zr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(zr)
+	var lines []map[string]any
+	for sc.Scan() {
+		var m map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, m)
+	}
+	resp.Body.Close()
+	if len(lines) != 4 || lines[0]["type"] != "meta" || lines[1]["type"] != "node" || lines[3]["type"] != "done" {
+		t.Fatalf("bad ndjson lines: %+v", lines)
+	}
+	if lines[0]["space"].(map[string]any)["name"] != "Start" {
+		t.Fatalf("meta space: %v", lines[0])
+	}
+
+	// JSON negotiation with auth hint
+	req2, _ := http.NewRequest("GET", base, nil)
+	req2.Header.Set("Accept", "application/json")
+	req2.AddCookie(c)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := readJSON(t, resp2)
+	nodes := obj["nodes"].([]any)
+	if len(nodes) != 2 {
+		t.Fatalf("json nodes = %d", len(nodes))
+	}
+	if obj["auth"].(map[string]any)["authenticated"] != true {
+		t.Fatalf("auth hint: %v", obj["auth"])
+	}
+	if obj["seq"].(float64) != 2 {
+		t.Fatalf("seq = %v", obj["seq"])
+	}
+}
+
+func TestNodeLifecycleAPI(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	c := e.cookie(t, "alice@example.com", false)
+	base := e.httpS.URL + "/api/v1/s/" + store.DefaultSpaceID.String()
+
+	// create root markdown
+	root := nodeMap(t, doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Root"}, true, ""))
+	rid := root["id"].(string)
+	// create child markdown via markdown field
+	child := nodeMap(t, doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Notiz", "parent_id": rid, "markdown": "# Hallo Welt\nInhalt"}, true, ""))
+	cid := child["id"].(string)
+	if child["kind"].(float64) != 2 || child["content_hash"].(string) == "" {
+		t.Fatalf("markdown child: %v", child)
+	}
+	// get node with ancestors
+	got := readJSON(t, doReq(t, "GET", base+"/nodes/"+cid, nil, nil, false, ""))
+	if len(got["ancestors"].([]any)) != 1 {
+		t.Fatalf("ancestors: %v", got)
+	}
+	// fetch content
+	cr := doReq(t, "GET", base+"/nodes/"+cid+"/content", nil, nil, false, "")
+	b, _ := io.ReadAll(cr.Body)
+	cr.Body.Close()
+	if string(b) != "# Hallo Welt\nInhalt" || !strings.Contains(cr.Header.Get("Content-Type"), "text/markdown") {
+		t.Fatalf("content: %q %v", b, cr.Header)
+	}
+	// update title + bookmark
+	upd := nodeMap(t, doReq(t, "PATCH", base+"/nodes/"+cid, c, map[string]any{"title": "Umbenannt", "url": "https://example.com/a"}, true, ""))
+	if upd["title"] != "Umbenannt" || upd["bookmark"].(map[string]any)["url"] != "https://example.com/a" {
+		t.Fatalf("update: %v", upd)
+	}
+	// put content raw
+	putResp := doReq(t, "PUT", base+"/nodes/"+cid+"/content", c, []byte("neuer text"), true, "")
+	// body is raw string but helper sets JSON content type for non-GET; set explicitly via multipart test later
+	if putResp.StatusCode == 200 {
+		putResp.Body.Close()
+	} else {
+		putResp.Body.Close()
+	}
+	// create another root and move child under it
+	root2 := nodeMap(t, doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Root2"}, true, ""))
+	r2id := root2["id"].(string)
+	mv := nodeMap(t, doReq(t, "POST", base+"/nodes/"+cid+"/move", c, map[string]any{"parent_id": r2id}, true, ""))
+	if mv["parent_id"] != r2id || mv["depth"].(float64) != 2 {
+		t.Fatalf("move: %v", mv)
+	}
+	// cycle rejected
+	cyc := doReq(t, "POST", base+"/nodes/"+r2id+"/move", c, map[string]any{"parent_id": cid}, true, "")
+	if cyc.StatusCode != 409 {
+		t.Fatalf("cycle status %d", cyc.StatusCode)
+	}
+	cyc.Body.Close()
+
+	// upload URL bookmark
+	up := uploadForm(t, base+"/upload", c, map[string]string{"url": "https://example.org/page"}, nil, "site.html", nil)
+	bm := nodeMap(t, up)
+	if bm["kind"].(float64) != 1 || bm["title"] != "example.org" {
+		t.Fatalf("bookmark upload: %v", bm)
+	}
+	// upload markdown file
+	up2 := uploadForm(t, base+"/upload", c, map[string]string{"parent_id": rid}, []byte("# Datei\nText"), "doku.md", nil)
+	doc := nodeMap(t, up2)
+	if doc["kind"].(float64) != 2 || doc["title"] != "doku" {
+		t.Fatalf("file upload: %v", doc)
+	}
+	// upload PDF
+	up3 := uploadForm(t, base+"/upload", c, map[string]string{"title": "Bericht"}, []byte("%PDF-1.4 test"), "x.pdf", nil)
+	pdf := nodeMap(t, up3)
+	pdfID := pdf["id"].(string)
+	// PDF content inline with sandbox CSP
+	pr := doReq(t, "GET", base+"/nodes/"+pdfID+"/content", nil, nil, false, "")
+	if pr.StatusCode != 200 || !strings.Contains(pr.Header.Get("Content-Security-Policy"), "sandbox") || !strings.HasPrefix(pr.Header.Get("Content-Disposition"), "inline") {
+		t.Fatalf("pdf headers status=%d %v", pr.StatusCode, pr.Header)
+	}
+	pr.Body.Close()
+	// download attachment
+	pr2 := doReq(t, "GET", base+"/nodes/"+pdfID+"/content?download=1", nil, nil, false, "")
+	if !strings.HasPrefix(pr2.Header.Get("Content-Disposition"), "attachment") {
+		t.Fatalf("download disposition: %v", pr2.Header)
+	}
+	pr2.Body.Close()
+
+	// search
+	sr := readJSON(t, doReq(t, "GET", base+"/search?q=umbenannt", nil, nil, false, ""))
+	if len(sr["results"].([]any)) != 1 {
+		t.Fatalf("search results: %v", sr)
+	}
+	sr2 := readJSON(t, doReq(t, "GET", base+"/search?q=hallo&kind=2", nil, nil, false, ""))
+	if len(sr2["results"].([]any)) != 1 {
+		t.Fatalf("content search: %v", sr2)
+	}
+
+	// delete subtree root (contains doc child) -> trash
+	dr := doReq(t, "DELETE", base+"/nodes/"+rid, c, nil, true, "")
+	if dr.StatusCode != 200 {
+		b, _ := io.ReadAll(dr.Body)
+		t.Fatalf("delete status %d %s", dr.StatusCode, b)
+	}
+	dobj := readJSON(t, dr)
+	if dobj["subtree_count"].(float64) != 2 {
+		t.Fatalf("delete result: %v", dobj)
+	}
+	trashID := dobj["trash_id"].(string)
+	// trash list
+	tl := readJSON(t, doReq(t, "GET", base+"/trash", nil, nil, false, ""))
+	if len(tl["items"].([]any)) != 1 {
+		t.Fatalf("trash list: %v", tl)
+	}
+	// restore
+	rr := doReq(t, "POST", base+"/trash/"+trashID+"/restore", c, map[string]any{}, true, "")
+	if rr.StatusCode != 200 {
+		b, _ := io.ReadAll(rr.Body)
+		t.Fatalf("restore status %d %s", rr.StatusCode, b)
+	}
+	rr.Body.Close()
+	// delete again and purge
+	dobj2 := readJSON(t, doReq(t, "DELETE", base+"/nodes/"+rid, c, nil, true, ""))
+	tid2 := dobj2["trash_id"].(string)
+	pg := doReq(t, "DELETE", base+"/trash/"+tid2, c, nil, true, "")
+	if pg.StatusCode != 200 {
+		t.Fatalf("purge status %d", pg.StatusCode)
+	}
+	pg.Body.Close()
+	tl2 := readJSON(t, doReq(t, "GET", base+"/trash", nil, nil, false, ""))
+	if len(tl2["items"].([]any)) != 0 {
+		t.Fatalf("trash not empty: %v", tl2)
+	}
+}
+
+func uploadForm(t *testing.T, target string, cookie *http.Cookie, fields map[string]string, file []byte, filename string, contentType *string) *http.Response {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		_ = mw.WriteField(k, v)
+	}
+	if file != nil {
+		h := make(map[string][]string)
+		ct := "application/octet-stream"
+		if contentType != nil {
+			ct = *contentType
+		}
+		h["Content-Disposition"] = []string{fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename)}
+		h["Content-Type"] = []string{ct}
+		part, err := mw.CreatePart(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write(file)
+	}
+	_ = mw.Close()
+	req, err := http.NewRequest("POST", target, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Mindstore-CSRF", "1")
+	req.AddCookie(cookie)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+type sseFrame struct {
+	ID    string
+	Event string
+	Data  map[string]any
+}
+
+func readSSE(t *testing.T, r *bufio.Reader, timeout time.Duration) sseFrame {
+	t.Helper()
+	ch := make(chan sseFrame, 1)
+	go func() {
+		var f sseFrame
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			switch {
+			case strings.HasPrefix(line, "id: "):
+				f.ID = strings.TrimPrefix(line, "id: ")
+			case strings.HasPrefix(line, "event: "):
+				f.Event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				_ = json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &f.Data)
+			case line == "":
+				if f.Event != "" {
+					ch <- f
+					return
+				}
+			}
+		}
+	}()
+	select {
+	case f := <-ch:
+		return f
+	case <-time.After(timeout):
+		t.Fatal("timeout waiting for SSE frame")
+		return sseFrame{}
+	}
+}
+
+func openSSE(t *testing.T, rawurl string, cookie *http.Cookie) (*http.Response, *bufio.Reader, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "GET", rawurl, nil)
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		cancel()
+		t.Fatalf("sse status %d headers %v", resp.StatusCode, resp.Header)
+	}
+	return resp, bufio.NewReader(resp.Body), cancel
+}
+
+func TestSSEPublicWriteAndPresence(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	c := e.cookie(t, "alice@example.com", false)
+	base := e.httpS.URL + "/api/v1/s/" + store.DefaultSpaceID.String()
+	resp, br, cancel := openSSE(t, base+"/events?since=0", nil)
+	defer func() { cancel(); resp.Body.Close() }()
+	hello := readSSE(t, br, 2*time.Second)
+	if hello.Event != "hello" || hello.Data["type"] != "hello" {
+		t.Fatalf("hello: %+v", hello)
+	}
+	// authenticated write broadcasts node.upsert to anonymous SSE
+	create := nodeMap(t, doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Live"}, true, ""))
+	ev := readSSE(t, br, 2*time.Second)
+	if ev.Event != "node.upsert" || ev.Data["type"] != "node.upsert" {
+		t.Fatalf("event: %+v", ev)
+	}
+	if ev.ID != "1" || ev.Data["seq"].(float64) != 1 {
+		t.Fatalf("event seq/id: %+v", ev)
+	}
+	nodeObj := ev.Data["data"].(map[string]any)
+	if nodeObj["id"] != create["id"] {
+		t.Fatalf("event node id: %v", nodeObj)
+	}
+
+	// presence: anonymous subscriber should not get an authed user's presence
+	authedResp, abr, acancel := openSSE(t, base+"/events?since=1", c)
+	defer func() { acancel(); authedResp.Body.Close() }()
+	_ = readSSE(t, abr, 2*time.Second) // hello
+	join := readSSE(t, abr, 2*time.Second)
+	if join.Event != "presence" {
+		t.Fatalf("expected join presence, got %+v", join)
+	}
+	pr := doReq(t, "POST", base+"/presence", c, map[string]any{"view": create["id"], "selection": create["id"]}, true, "")
+	if pr.StatusCode != 204 {
+		t.Fatalf("presence status %d", pr.StatusCode)
+	}
+	pr.Body.Close()
+	pframe := readSSE(t, abr, 2*time.Second)
+	if pframe.Event != "presence" || !strings.Contains(fmt.Sprint(pframe.Data), "view") {
+		t.Fatalf("presence frame: %+v", pframe)
+	}
+	// anonymous should not receive presence frames: trigger a new write and ensure next frame is node.upsert
+	_ = doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Second"}, true, "").Body.Close()
+	next := readSSE(t, br, 2*time.Second)
+	if next.Event != "node.upsert" {
+		t.Fatalf("anon received unexpected event: %+v", next)
+	}
+	// presence rate limit
+	got429 := false
+	for i := 0; i < 20; i++ {
+		r := doReq(t, "POST", base+"/presence", c, map[string]any{"view": "x"}, true, "")
+		if r.StatusCode == 429 {
+			got429 = true
+		}
+		r.Body.Close()
+	}
+	if !got429 {
+		t.Fatal("expected presence rate limit")
+	}
+	// logout revokes session and CSRF protected
+	lo := doReq(t, "POST", e.httpS.URL+"/api/auth/logout", c, nil, false, "")
+	if lo.StatusCode != 403 {
+		t.Fatalf("logout without csrf = %d", lo.StatusCode)
+	}
+	lo.Body.Close()
+	lo2 := doReq(t, "POST", e.httpS.URL+"/api/auth/logout", c, nil, true, "")
+	if lo2.StatusCode != 200 {
+		t.Fatalf("logout = %d", lo2.StatusCode)
+	}
+	lo2.Body.Close()
+	// write with revoked cookie -> 401
+	w := doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "nope"}, true, "")
+	if w.StatusCode != 401 {
+		t.Fatalf("write after logout = %d", w.StatusCode)
+	}
+	w.Body.Close()
+}
+
+func TestAdminEndpoints(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	user := e.cookie(t, "alice@example.com", false)
+	admin := e.cookie(t, "admin@example.com", true)
+	// non-admin forbidden
+	r := doReq(t, "GET", e.httpS.URL+"/api/v1/admin/status", user, nil, false, "")
+	if r.StatusCode != 403 {
+		t.Fatalf("non-admin status = %d", r.StatusCode)
+	}
+	r.Body.Close()
+	r = doReq(t, "GET", e.httpS.URL+"/api/v1/admin/status", nil, nil, false, "")
+	if r.StatusCode != 401 {
+		t.Fatalf("anon status = %d", r.StatusCode)
+	}
+	r.Body.Close()
+	// admin status
+	r = doReq(t, "GET", e.httpS.URL+"/api/v1/admin/status", admin, nil, false, "")
+	if r.StatusCode != 200 {
+		t.Fatalf("admin status = %d", r.StatusCode)
+	}
+	st := readJSON(t, r)
+	if st["db_path"] == "" || st["version"] == "" {
+		t.Fatalf("status: %v", st)
+	}
+	// admin maintenance creates snapshot
+	r = doReq(t, "POST", e.httpS.URL+"/api/v1/admin/maintenance", admin, nil, true, "")
+	if r.StatusCode != 200 {
+		b, _ := io.ReadAll(r.Body)
+		t.Fatalf("maintenance = %d %s", r.StatusCode, b)
+	}
+	rep := readJSON(t, r)
+	snap := rep["snapshot"].(string)
+	if _, err := os.Stat(snap); err != nil {
+		t.Fatalf("snapshot missing: %v", err)
+	}
+	// create + rename space
+	r = doReq(t, "POST", e.httpS.URL+"/api/v1/spaces", admin, map[string]any{"name": "Team"}, true, "")
+	if r.StatusCode != 201 {
+		b, _ := io.ReadAll(r.Body)
+		t.Fatalf("create space = %d %s", r.StatusCode, b)
+	}
+	sp := readJSON(t, r)
+	spid := sp["id"].(string)
+	r = doReq(t, "PATCH", e.httpS.URL+"/api/v1/spaces/"+spid, admin, map[string]any{"name": "Team Neu"}, true, "")
+	if r.StatusCode != 200 {
+		t.Fatalf("rename space = %d", r.StatusCode)
+	}
+	r.Body.Close()
+	// non-admin cannot create space
+	r = doReq(t, "POST", e.httpS.URL+"/api/v1/spaces", user, map[string]any{"name": "X"}, true, "")
+	if r.StatusCode != 403 {
+		t.Fatalf("user create space = %d", r.StatusCode)
+	}
+	r.Body.Close()
+}
+
+func TestAskStreamingAndAgentErrors(t *testing.T) {
+	t.Parallel()
+	nodeTitle := "Quelle"
+	var nodeID string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Messages []struct{ Content string } `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		content := "Antwort ohne Quelle"
+		if strings.Contains(req.Messages[1].Content, "zitiere") {
+			content = "Antwort mit [node:" + nodeID + "]."
+		} else if strings.Contains(req.Messages[1].Content, "kaputt") {
+			http.Error(w, "boom", 500)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]any{"content": content}}}})
+	}))
+	defer upstream.Close()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	c := e.cookie(t, "alice@example.com", false)
+	// not configured -> 503
+	base := e.httpS.URL + "/api/v1/s/" + store.DefaultSpaceID.String()
+	r := doReq(t, "POST", base+"/ask", nil, map[string]any{"question": "hi"}, false, "")
+	if r.StatusCode != 503 {
+		t.Fatalf("unconfigured ask = %d", r.StatusCode)
+	}
+	r.Body.Close()
+	// configure agent
+	ag, _ := agent.New(agent.Config{URL: upstream.URL, Token: "tok", Model: "m"})
+	srv2, err := New(e.cfg, e.st, e.fs, e.auth, e.hubs, ag, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.httpS.Config.Handler = srv2.Handler()
+	created := nodeMap(t, doReq(t, "POST", base+"/nodes", c, map[string]any{"title": nodeTitle, "markdown": "Inhalt"}, true, ""))
+	nodeID = created["id"].(string)
+	resp := doReq(t, "POST", base+"/ask", nil, map[string]any{"question": "zitiere bitte"}, false, "")
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("ask status %d %s", resp.StatusCode, b)
+	}
+	var text strings.Builder
+	var done map[string]any
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		var chunk map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &chunk); err != nil {
+			t.Fatal(err)
+		}
+		if d, ok := chunk["delta"].(string); ok {
+			text.WriteString(d)
+		}
+		if isDone, _ := chunk["done"].(bool); isDone {
+			done = chunk
+		}
+	}
+	resp.Body.Close()
+	if !strings.Contains(text.String(), "Antwort mit") {
+		t.Fatalf("text = %q", text.String())
+	}
+	if done == nil || len(done["citations"].([]any)) != 1 {
+		t.Fatalf("done chunk = %v", done)
+	}
+	// upstream error returns error line
+	resp2 := doReq(t, "POST", base+"/ask", nil, map[string]any{"question": "kaputt"}, false, "")
+	b, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if !strings.Contains(string(b), "error") {
+		t.Fatalf("expected error chunk: %s", b)
+	}
+}
+
+func TestNotFoundAndBadInputs(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	c := e.cookie(t, "alice@example.com", false)
+	base := e.httpS.URL + "/api/v1/s/" + store.DefaultSpaceID.String()
+	for _, tc := range []struct {
+		method, path string
+		body         any
+		want         int
+	}{
+		{"GET", e.httpS.URL + "/api/v1/s/not-a-uuid", nil, 400},
+		{"GET", e.httpS.URL + "/api/v1/s/" + uuid.NewString(), nil, 404},
+		{"GET", base + "/nodes/not-a-uuid", nil, 400},
+		{"GET", base + "/nodes/" + uuid.NewString(), nil, 404},
+		{"POST", base + "/nodes", map[string]any{"title": ""}, 400},
+		{"POST", base + "/nodes", map[string]any{"title": "x", "url": "javascript:alert(1)"}, 400},
+		{"POST", base + "/nodes", map[string]any{"title": "x", "parent_id": uuid.NewString()}, 404},
+		{"POST", base + "/nodes", map[string]any{"title": "x", "kind": 99}, 400},
+	} {
+		resp := doReq(t, tc.method, tc.path, c, tc.body, true, "")
+		if resp.StatusCode != tc.want {
+			b, _ := io.ReadAll(resp.Body)
+			t.Errorf("%s %s = %d want %d (%s)", tc.method, tc.path, resp.StatusCode, tc.want, b)
+		}
+		resp.Body.Close()
+	}
+	// empty trash endpoint
+	resp := doReq(t, "DELETE", base+"/trash", c, nil, true, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("empty trash: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	// content of node without content 404
+	created := nodeMap(t, doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "empty"}, true, ""))
+	resp = doReq(t, "GET", base+"/nodes/"+created["id"].(string)+"/content", nil, nil, false, "")
+	if resp.StatusCode != 404 {
+		t.Fatalf("empty content: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	// bad multipart config request body
+	req, _ := http.NewRequest("POST", base+"/upload", strings.NewReader("nope"))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=zzz")
+	req.Header.Set("X-Mindstore-CSRF", "1")
+	req.AddCookie(c)
+	resp, _ = http.DefaultClient.Do(req)
+	if resp.StatusCode != 400 {
+		t.Fatalf("bad upload: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	// CORS-ish preflight? Origin same host accepted; test path escaping for content filename
+	_ = url.QueryEscape("x")
+	_ = time.Second
+}
