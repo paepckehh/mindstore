@@ -4,3 +4,4 @@
 /store/
 *.tmp
 .crush/
+/session.key
