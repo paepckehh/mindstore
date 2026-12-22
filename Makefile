@@ -37,12 +37,17 @@ run: update build
 	OIDC_ISSUER=https://sso.dbt.corp \
 	OIDC_CLIENT_ID=mindstore \
 	OIDC_CLIENT_SECRET=insecure_secret \
-	OIDC_REDIRECT_URL=https://mindstore.dbt.corp/callback \
+	OIDC_REDIRECT_URL=https://mindstore.dbt.corp/api/auth/callback \
 	OIDC_ADMIN_GROUP=admin-mindstore \
-	BRAND_LOGO_URL=https://res.dbt.corp/branding/debitor_dark.svg \
+	OIDC_PROVIDER_NAME=Authelia \
+	BRAND_NAME='Debitor' \
+	BRAND_COMPANY_NAME='Debitor Inkasso GmbH' \
+	BRAND_LOGO_URL='https://res.dbt.corp/branding/debitor.png' \
+	BRAND_LOGO_DARK_URL='https://res.dbt.corp/branding/debitor_dark.svg' \
 	BRAND_VENDOR_URL=https://start.dbt.corp \
-	BRAND_LOGIN_LINE1='Der Mindstore der Debitor-Inkasso GmbH.' \
-	BRAND_LOGIN_LINE2='👍 Have Fun! 👍' \
+	MINDSTORE_LOGIN_LINE1='Der Mindstore Hive der Debitor-Inkasso GmbH.' \
+	MINDSTORE_LOGIN_LINE2='⛅ Eine Debitor interne DebiCloud App. ⛅' \
+	MINDSTORE_LOGIN_LINE3='👍 Hab einen guten Start in den Tag! 👍' \
 	./$(PROJECT)
 
 deps:

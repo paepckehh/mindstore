@@ -7,7 +7,12 @@ working rules. Status per section: **[set]** fixed, **[plan]** designed, not yet
 
 Planned sections, added in this order as each is designed: 1 Storage, 2 WebUI,
 3 Mind-spaces and realtime push, 4 Node API, 5 Auth (OIDC), 6 AI agent integration.
-§1 is designed, §2–§3 are designed as a vision and drive §4–§5; none is built yet.
+§1, §2, §3 and the §5 auth model are designed as a vision; §4–§6 endpoint detail is
+pending. None is built yet.
+
+Reading is public and barrier-free without authentication. Login (OIDC / Authelia) is
+only needed to create or modify; the login entry is a small control in the top-right
+HUD corner.
 
 ## 1. Storage layer
 
@@ -185,6 +190,17 @@ CREATE TABLE bookmarks (            -- side table of kind 1
   checked_at   INTEGER NOT NULL,
   favicon_hash BLOB REFERENCES blobs(hash)
 ) STRICT;
+
+CREATE TABLE trash (                -- deleted subtree snapshot, see 1.9
+  id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+  space_id   BLOB NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  parent_id  BLOB,
+  pos        INTEGER NOT NULL,
+  deleted_at INTEGER NOT NULL,
+  deleted_by TEXT NOT NULL,
+  payload    BLOB NOT NULL          -- zstd-compressed JSON subtree and bookmarks
+) STRICT;
+CREATE INDEX trash_space ON trash(space_id, deleted_at);
 ```
 
 Go types (`internal/store`):
@@ -228,9 +244,10 @@ Rules the schema enforces by itself:
   shifts the younger siblings left, positions stay gapless 1..child_count.
 - **Root cap** (≤255 roots per space): counted by the writer inside its transaction —
   at most 255 rows, no extra column.
-- **Delete**: collect the subtree with a recursive CTE, decrement the refcount of
-  every referenced blob (delete `blobs` rows reaching 0), then delete the node — the
-  foreign key cascades the descendants.
+- **Delete**: collect the subtree and its bookmarks with a recursive CTE, compress
+  them into one `trash` row, then delete the node — the foreign key cascades the
+  descendants. Blob refcounts stay reserved while the subtree is in trash; the purge
+  in 1.9 decrements them and deletes `blobs` rows reaching 0.
 - **Spaces**: every node belongs to exactly one space. `blobs` and the file store are
   global: the same document in two spaces is stored once.
 
@@ -247,9 +264,10 @@ result and duration; a failed step is logged and the round continues.
 | 4 Verify | open the copy with `mode=ro&immutable=1`, `PRAGMA quick_check` must be `ok` |
 | 5 Compress | zstd (`github.com/klauspost/compress/zstd`, pure Go) at `SpeedUltraCompression` — the binary-tree optimal parser of zstd level 19, the highest level the library offers — into `mindstore-YYYYMMDD.db.zst.tmp`, decode it once against the copy, then rename |
 | 6 Rotate | delete snapshots beyond the newest 14 |
-| 7 Optimize | `ANALYZE`, `PRAGMA optimize` — fresh planner statistics |
-| 8 Scrub | file store integrity, below |
-| 9 Resume | release the write queue |
+| 7 Trash purge | delete trash rows older than 30 days, decrement their blob refcounts and delete `blobs` rows reaching 0 (files stay; scrub reports orphans) |
+| 8 Optimize | `ANALYZE`, `PRAGMA optimize` — fresh planner statistics |
+| 9 Scrub | file store integrity, below |
+| 10 Resume | release the write queue |
 
 Snapshots contain the database only; the file store is not backed up. Restoring:
 stop the service, decompress a snapshot to the database path, delete stale
@@ -274,176 +292,456 @@ modified or deleted automatically.
 |---|---|
 | `modernc.org/sqlite` v1.64.0 | SQLite, no CGO |
 | `github.com/zeebo/blake3` v0.3.0 | content digests |
-| `github.com/klauspost/compress` v1.21.0 | zstd snapshots |
+| `github.com/klauspost/compress` v1.21.0 | zstd snapshots and trash payloads |
 | `github.com/google/uuid` | UUIDv4 |
 
-## 2. WebUI — the mind-space [plan: vision]
+### 1.9 Trash, restore and undo [plan]
+
+Delete is recoverable by default:
+
+- **Trash**: a delete moves the subtree snapshot into `trash` in the same writer
+  transaction as the node removal. Blob refcounts remain reserved; content stays
+  readable for restore and is purged after 30 days by maintenance (1.7).
+- **Restore**: the writer validates the original parent still exists and the place is
+  free (capacity, depth after re-parent changes); it re-inserts the nodes and bookmarks
+  with their IDs and positions, recomputes depth, and deletes the trash row. If the
+  parent is gone or full the restore fails with a clear error; the UI offers a target.
+- **Purge**: explicit "Papierkorb leeren" or maintenance expiry deletes the trash row,
+  decrements refcounts for the payload's blob hashes and removes `blobs` rows reaching
+  0; files stay in the file store and are reported by scrub if orphaned.
+- **Undo**: the UI offers an undo toast for the user's recent rename, move, create and
+  delete actions (an inverse write; delete undo restores from trash). The server does
+  not keep a separate operation-history table beyond trash and the SSE ring.
+
+## 2. WebUI — Mission Control // Crew-Assisted Observatory [plan: vision]
 
 ### 2.1 One idea
 
-The tree is a galaxy, the camera is a spaceship. Nodes are real, crisp surfaces —
-not blurred sprites — floating in depth; every state change is a physical event: a
-focus jump flies the camera in, children burst out of their parent, the other roots are
-shoved aside ballistically and settle. Prior art splits in two camps, and neither has
-both halves: graph and whiteboard tools (TheBrain, Cosmograph, Miro, Obsidian Canvas)
-are fast but flat and unstructured, or slow at scale; presentation ZUIs (Prezi) fly but
-are linear and disorienting. mindstore binds the two: free spatial flight over a strict,
-collapsible 255/255/255 tree whose structure is visible at every zoom level.
+The tree is a galaxy, the camera is a spaceship, and the identity is DEBICLOUD Mission
+Control, shared with the error atlas. A strict 255/255/255 tree is flown as a spatial
+canvas with ballistic focus choreography; three small functional crew sidekicks —
+NOVA (Systems Engineer), ORBIT (Navigator) and ATLAS (Crew Agent) — give empty,
+system and AI states a recognizable, company-specific personality without heavy
+graphics. Reading is public and barrier-free; login only unlocks writing (2.3). The
+design targets baseline business laptops with Firefox/LibreWolf first: energy comes
+from choreography and timing, not from GPU effects (2.7). Prior art splits in two
+camps: graph/whiteboard tools are flat, or presentation ZUIs fly but are linear and
+disorienting; mindstore binds free spatial flight with a strict collapsible tree and
+adds live presence, grounded AI and a recoverable trash.
 
-### 2.2 Stack
+### 2.2 Stack, assets and rendering discipline
 
 - No framework, no npm, no build step: plain ES modules and CSS, embedded in the
   binary like every other asset. A tiny spring engine (~30 lines) replaces an
-  animation library.
+  animation library; no dependency is loaded at runtime from the network.
 - **No WebGL, no 3D rotation on content.** Nodes are DOM cards moved with
-  `translate` + `scale` only. Scale keeps text pixel-crisp; perspective or
-  `translateZ` resamples text into a blurry bitmap. Depth comes from scale, fog
-  (opacity by distance), shadow, and a parallax backdrop — not from tilt.
-- Layers, back to front: backdrop canvas (starfield dust, slow parallax with the
-  camera), edge canvas (curves from parent to child, redrawn per frame), node layer
-  (DOM cards), HUD (path, palette, presence, minimap).
+  `translate` + `scale` only. Depth comes from scale, opacity fog and a pre-baked
+  backdrop — not from tilt; perspective or `translateZ` resamples text into a blurry
+  bitmap.
+- Layers back to front: static pre-baked backdrop (aurora gradients + fine grain on a
+  fixed element), edge Canvas2D (dirty-redrawn, viewport-sized), node layer (DOM
+  cards), HUD/palette/popover, crew sprite layer.
 - Virtualisation: a node card exists in the DOM only while it is inside 1.5× the
-  viewport and larger than the dot level-of-detail. Budget: ≤ ~600 mounted cards,
-  style writes batched once per animation frame. Below scale 0.45 a node degrades to
-  a dot with its kind color (semantic zoom).
+  viewport and larger than the dot level-of-detail. Mounted-card and DPR budgets are
+  tiered in 2.7: ≤150 Lite, ≤300 Balanced, ≤600 Cinematic; style writes batched once
+  per animation frame. Below scale 0.45 a node degrades to a dot with its kind icon
+  and colour (semantic zoom).
 - `will-change` is set on gesture start and removed at rest; it never lives in a
   stylesheet.
+- **Baseline-first platform use**: self-contained assets, embedded subset variable
+  sans font (German glyphs, tabular numerals), no external fonts or telemetry. Optional
+  APIs are feature-detected enhancements only: View Transitions API (card → stage
+  morph), Popover API (palette/menus), `content-visibility`; all have plain-DOM
+  fallbacks and none is required in Firefox ESR/LibreWolf.
+- **Ship budget** for the shell (excluding snapshot data): HTML+CSS+JS ≤ ~250 KB gzip,
+  JS ≤ ~60 KB gzip, crew sprites ≤ ~30 KB total, font subset ≤ ~120 KB; no
+  Chromium-only or GPU-only feature is required for full read/write use.
 
-### 2.3 Login
+### 2.3 Access, login and session
 
-The scene loads first: an empty dark space with slow drifting dust. Over it, one glass
-card — brand logo, one line, one button „Anmelden mit Authelia". Nothing else.
-After login the card dissolves and the first mind-space flies in.
+**Public read, barrier-free.** Every read path works without authentication and
+without a login wall: scene load, space snapshot, SSE change stream, node content,
+search, Atlas and downloads. The scene renders immediately for anonymous visitors;
+`/api/auth/me` is checked asynchronously only to update the HUD corner. Anonymous
+visitors can pan, zoom, focus, read content, search and follow the live view.
 
-The session is an absolute 21 days from login: HttpOnly, Secure, SameSite=Lax, a
-signed value (chrony's scheme). No silent renewal — at expiry the login card fades in
-over the untouched scene, the view (focus node, space) is kept in the URL
-(`/s/{space}/n/{node}`), and one click on the button returns to it. Authelia's own
-"remember me" session defaults to one month, longer than ours, so the second click
-normally needs no password.
+**Corner login.** A small control sits in the top-right HUD corner:
 
-### 2.4 The scene
+- Anonymous: a compact „Anmelden" button with the provider label (`OIDC_PROVIDER_NAME`,
+  default „Authelia"). Clicking opens a small glass-lite popover/card — brand logo
+  (dark variant), the configured `MINDSTORE_LOGIN_LINE1..3` lines, a short read-only
+  hint, and one primary button „Mit Authelia anmelden" which starts OIDC login; a
+  button can also navigate directly to `/api/auth/login`.
+- Creating, modifying, moving, uploading, restoring, deleting or sending presence
+  requires login. If an anonymous user attempts a write, the action is not optimistically
+  applied; the login popover opens and the intended target/draft is preserved.
+- Authenticated: the corner control becomes the avatar/name chip with a menu
+  („Abmelden", admin actions for `OIDC_ADMIN_GROUP`). Logout drops write rights and
+  presence; public reading continues seamlessly.
 
-- **Empty** (no roots): one ghost node at the center, a dim ring and the hint
-  „Doppelklick, um den ersten Knoten zu schaffen".
-- **Roots**: up to 255 root cards in a loose ring around the center, all closed, scaled
-  to fit, kind-colored icon, title, subtitle. A closed node shows its children as an
-  **orbit** of small dots around it — one dot per child up to 12, then dots plus a
-  count. The orbit is the collapsed state made visible.
-- **Card**: frosted dark glass with a fine rim light, icon by kind (plain, bookmark
-  with its favicon, markdown, PDF, office document), title, one-line subtitle,
-  updated time. Hover: scale 1.03, rim brightens. Drag: follows the pointer with
-  inertia. Drop on another card: moves under it (target gets a soft ring).
-- **Create**: double-click empty space or `N` spawns a card at the pointer; it pops
-  in from scale 0.6 with a slight overshoot and takes focus for typing the title.
+The session is an absolute 21 days from login: HttpOnly, Secure, SameSite=Lax signed
+cookie (chrony's scheme), OIDC callback `/api/auth/callback`, state/nonce validated
+and writes protected against CSRF (same-origin + header/origin check). No silent
+renewal: at expiry reading continues, the corner shows „Anmelden" again, the next
+write returns 401 and opens the login popover while keeping the view
+(`/s/{space}/n/{node}`) and unsaved text in place. Authelia's own "remember me"
+session is typically longer, so the second click normally needs no password.
 
-### 2.5 Focus — the signature move
+Provider label is configurable; do not hardcode the IdP name in UI or docs. Canonical
+brand/auth environment names: `BRAND_NAME`, `BRAND_COMPANY_NAME`, `BRAND_LOGO_URL`,
+`BRAND_LOGO_DARK_URL`, `BRAND_VENDOR_URL`, `MINDSTORE_LOGIN_LINE1..3`, `OIDC_ISSUER`,
+`OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL`, `OIDC_ADMIN_GROUP`,
+`OIDC_PROVIDER_NAME`.
+
+### 2.4 Visual language — Mission Control
+
+The visual identity is the DEBICLOUD Mission Control system already proven by the error
+atlas (static aurora, subtle grid, fine grain, HUD chips, crew cards, <35 KB gzip):
+
+- **Atmosphere**: true-black/deep-indigo base with pre-baked static aurora radial
+gradients, a faint grid and static fine grain (tiny data-URI noise) that also dithers
+banding. No runtime blur filters, no animated grain, no full-screen blend modes. In
+true black / OLED skin the background uses pure black.
+- **Glass-lite chrome**: HUD, popovers, inspector and the login popover use translucent
+fill + 1px specular rim + inset highlight and small shadow — the glass look without
+`backdrop-filter`. Optional blur is a Cinematic-only enhancement on fixed chrome,
+never on node cards or over the moving canvas; `prefers-reduced-transparency`
+forces opaque surfaces.
+- **Typography**: one embedded subset variable sans with tabular numerals; tabular
+times; German UI text. Focus may animate weight/tracking on the single focused
+card only; no layout-thrashing animated text.
+- **Colour**: low-saturation accent per node kind (plain, bookmark, markdown, PDF,
+office document), one distinct signal accent for selection/action; kind is always
+icon + label + shape as well as colour (never colour alone), contrast ≥4.5:1.
+- **Crew art**: NOVA, ORBIT and ATLAS use compact brand-approved sprites matching the
+error-atlas palette; no neon/cyberpunk clichés.
+
+### 2.5 The scene, creation and drag/drop
+
+- **Empty** (no roots): one ghost node at the center, a dim ring, ORBIT pointing at it
+and the hint „Doppelklick, um den ersten Knoten zu schaffen". Anonymous readers see
+it too; the hint opens the login popover when they try to create.
+- **Roots**: up to 255 roots in a loose orbit around the center, closed, scaled to fit,
+kind icon + title + subtitle. At overview scale they degrade to kind dots; the Atlas
+(2.8) is the readable 255-root overview. A closed node shows its children as an
+**orbit** of small dots around it — one dot per child up to 12, then dots plus a count.
+- **Card**: glass-lite surface with rim light, icon by kind (bookmark shows favicon),
+title, one-line subtitle, updated time, presence marker. Hover: scale 1.03, rim
+brightens. Drag (authenticated): follows pointer with inertia; drop on another card
+moves under it (target soft ring); drop between siblings reorders; drop on empty space
+moves to root (within limits). Anonymous drags open the login popover instead.
+- **Keyboard move/reorder**: arrows move focus; `Alt+←/→` reorder sibling position;
+`Alt+↑` moves to parent; `Alt+↓` moves under selected child — WCAG 2.2 single-pointer
+alternative for every drag operation.
+- **Create**: double-click empty space or `N` spawns a card at the pointer (authenticated
+only; otherwise login popover); it pops in from scale 0.6 with a slight overshoot and
+takes focus for typing the title. `Esc` cancels.
+- **Drop/paste creation** (authenticated): dropping or pasting files creates the right
+kind (markdown `.md`, PDF, office document); pasted URLs create a bookmark; pasted
+text creates a markdown/plain node. Show a ghost target/insertion preview; multi-file
+uploads queue with progress and completion via NOVA.
+- Read-only visitors can pan, zoom, focus, open the content stage, search, use Atlas,
+follow public updates and read everything; write controls are gated by login rather
+than blocked by a wall.
+
+### 2.6 Focus — the signature move and content stage
 
 Click a card:
 
-1. **Flight**: the camera flies to the clicked node (damped spring, no overshoot on
-   the camera — overshoot on the camera is what makes zoom interfaces nauseating).
-2. **Unlock**: the clicked node settles at the center at full scale; its children
-   burst out of it radially in a staggered wave (inner ones first), each with an
-   outward velocity kick so it overshoots and swings back.
-3. **Push**: every other root is shoved outward along its direction from the center
-   with an impulse falling with distance — near ones fly far, far ones barely move.
-4. **Context**: ancestors stay visible as a dim trail behind (smaller, toward the top),
-   siblings of the focus shrink into an outer ring, deeper open branches scale
-   down ring by ring. Fog and scale tell the depth.
+1. **Flight**: the camera flies to the clicked node on a subtle curved arc (damped
+spring, no camera overshoot). A single speed-line/vignette overlay fades in proportion
+to camera velocity; edges fade to luminous threads during fast flight and redraw crisp
+at rest (performance + visual signature).
+2. **Unlock**: the node settles at center at full scale; its children burst radially in
+a staggered wave, inner ones first, each with an outward velocity kick and settle
+overshoot.
+3. **Push**: every other root is shoved outward along its direction from the center with
+an impulse falling with distance — near ones fly far, far ones barely move.
+4. **Context**: ancestors remain visible as a dim trail toward the top, siblings shrink
+into an outer ring, deeper open branches scale down ring by ring; fog and scale show
+depth.
+5. **Content stage**: the focused card morphs (View Transitions API where available,
+otherwise a short crossfade+scale) into a stage with its children in a halo. It opens
+the matching surface: markdown editor with live preview, sandboxed PDF viewer, office
+document download/open, bookmark preview/open, and an inspector (creator, timestamps,
+blob size/hash, move/rename/trash, copy deep link). Readers see read-only content;
+editing requires login.
 
 Click a child to dive again; `Backspace`, the trail or a breadcrumb chip zooms out with
-the same flight in reverse. Collapse folds the children back into the orbit.
+the same flight reversed. Collapse folds children back into the orbit. Keyboard:
+arrows move focus between parent/children/siblings, `Enter` opens, `Esc` steps back,
+`N` creates.
 
-### 2.6 Motion language
+### 2.7 Motion, performance tiers and baseline hardware
 
 | Motion | Spring (damping ratio ζ / stiffness) | Why |
 |---|---|---|
 | camera flight | ζ 0.9, k 700 | calm, never overshoots |
 | layout shift, push, collapse | ζ 0.8, k 380 + impulse | physical, a touch of bounce |
 | spawn, pop-in | ζ 0.6, k 800 | playful accent, short |
-| color, opacity | ζ 1.0 | never overshoots |
+| colour, opacity | ζ 1.0 | never overshoots |
 
-One integrator (semi-implicit Euler, fixed 120 Hz substeps) drives everything.
-`prefers-reduced-motion`: no flights, no parallax drift, no impulses — targets are
-reached with a short dissolve; direct manipulation (drag, pinch, wheel) stays.
+One integrator (semi-implicit Euler, fixed 120 Hz substeps) drives every JS motion.
+The loop runs **only while something is active**; at rest there is no rAF loop, no
+redraw, no CSS filter animation. Pause everything when `document.visibilityState` is
+hidden. Animate only `transform` and `opacity`; no blur/filter/shadows on moving cards;
+`will-change` only during active gesture/flight.
 
-### 2.7 Orientation and company
+**Rendering tiers** — default **Auto** starts in Lite and measures real frame timing
+during interaction; it promotes to Balanced only after sustained p95 frame ≤18 ms over
+2 s (never auto-promotes to Cinematic); it downgrades immediately on slow frames.
+Manual pin persists (localStorage, in-memory fallback).
 
-- **Trail + minimap**: the ancestor trail and a small live schematic of the open tree
-  with the viewport frame (a zoomable interface without an overview loses its users).
-- **Command palette** `Ctrl/⌘ K`: instant search over titles of the whole space, jump
-  to any node with a flight.
-- **Presence**: other users appear as small avatar chips on the card they look at, a
-  count in the HUD; click a chip to fly to their view.
-- Keyboard-first: arrows move focus between parent, children and siblings, `Enter`
-  opens, `Esc` steps back, `N` creates.
+| Tier | When | Backdrop | DOM cards | DPR cap | Edges | Crew/motion |
+|---|---|---|---|---|---|---|
+| **Lite** | Auto start, `prefers-reduced-motion`, `hardwareConcurrency ≤ 4`, software rendering | Static pre-baked aurora/grid/grain; no parallax; no backdrop-filter | ≤150 | 1.0 | Simplified Canvas2D, dirty redraw; fade to thread during fast flight | Small transform/opacity idle only; static under reduced motion |
+| **Balanced** | Auto promotion on stable frames | Static aurora; optional 2-layer slow transform-only parallax | ≤300 | 1.25 | Canvas2D dirty redraw; fade during fast flight | Full springs + basic crew reactions |
+| **Cinematic** | Explicit opt-in only | Static + optional slow aurora drift; optional backdrop-filter on fixed HUD/login only | ≤600 | 2.0 | Full edge canvas | Full choreography + richer crew reactions |
 
-Style: true-black deep space, one accent color per node kind (low saturation), a single
-embedded sans font with tabular numerals, tabular time, no gradients, no glow —
-restraint is the style. Dark only; an OLED skin uses pure black.
+- Under `prefers-reduced-motion`: no flights, no parallax drift, no impulses, static
+crew — targets dissolve; direct manipulation (drag, pinch, wheel) stays.
+- Under `prefers-reduced-transparency`: opaque panels instead of glass-lite.
+- **Budgets**: shell HTML+CSS+JS ≤ ~250 KB gzip, JS ≤ ~60 KB gzip, crew sprites ≤ ~30 KB
+total, embedded font subset ≤ ~120 KB; long tasks <50 ms; release gate runs on a
+4-core/8 GB VM with integrated graphics and software rendering (e.g.
+`MOZ_WEBRENDER=0` / `LIBGL_ALWAYS_SOFTWARE=1`) in Firefox ESR/LibreWolf on Windows
+and Linux.
+- **Canvas rules**: viewport-sized Canvas2D only; draw visible edges/dots only;
+batch paths, no per-edge save/restore/shadow; pre-rendered dot glyphs; DPR capped per
+tier; no canvas redraw while idle.
+- **Gestures**: Pointer Events + pointer capture, `touch-action: none`, wheel with
+`ctrlKey` pinch zoom, two-finger/trackpad pan, drag threshold, momentum decay;
+44×44 px touch targets.
+
+### 2.8 Orientation, search and company
+
+- **Trail + minimap + Atlas**: ancestor trail, live minimap of the open tree with
+viewport frame, and a full-space **Atlas** overview (root constellations, search
+highlights, viewport frame, click-to-fly). Zoom-to-fit preserves the current focus and
+selection (avoids the Obsidian Canvas trap where fit jumps away from the selection).
+- **URL state**: `/s/{space}/n/{node}` plus serialized open trail/branch state; deep links
+auto-expand ancestors; reload, share and browser back/forward land on the same view.
+- **Command palette** `Ctrl/⌘ K`: instant search over titles and full text (SQLite
+FTS5 or an equivalent native index; semantic search through the agent when configured),
+filters by kind/creator/date, recent nodes, and actions (create, move, trash/restore,
+present, tier, crew on/off, login/logout). Keyboard-first with arrow navigation.
+- **Presence** (authenticated users only; anonymous readers are not listed): avatar
+chips, selection rings, and **live cursors** in world space — throttled ~20 Hz while
+moving (adaptive lower under crowd), interpolated client-side, no trails, idle fade,
+paused when tab hidden, server relays latest-wins and never stores/replays; silent
+for 30 s = gone.
+- **Follow mode**: clicking an avatar/presence chip makes the camera spring-track that
+peer; any local input immediately detaches with a „Folgen beendet" hint.
+- **Presenter/Tour mode**: an authenticated presenter drives the camera, followers ride
+along; optional ephemeral laser pointer and emoji reactions rendered on an overlay,
+never stored or replayed.
+- Keyboard-first overall: arrows move focus, `Enter` opens, `Esc` steps back, `N` creates.
+
+### 2.9 Content, files, security and recovery
+
+- **Content stage** (see 2.6): markdown edits with live preview and a sanitizing
+renderer (allowlist; raw HTML disabled); PDF shown in a sandboxed embed/viewer; office
+documents open/download; bookmarks open in a new tab with `noopener noreferrer` and
+show favicon/title. Content edits are authorized writes; anonymous readers get clean
+read-only views.
+- **Uploads**: drag/drop or paste, kind detection, size limits, content-addressed
+deduplication in the file store (1.5), progress + completion/error surfaced through NOVA;
+copy deep link and download actions in the inspector.
+- **Trash and undo**: delete shows subtree count confirmation and moves the subtree to
+trash (1.9); restore from trash UI; undo toast for recent create/rename/move/delete
+actions sends the inverse write; maintenance purges after 30 days.
+- **Failure handling**: optimistic changes are marked pending; server rejection hydrates
+the authoritative node and shows a clear error toast; a 401 opens the login popover
+and preserves the draft/target; offline/reconnect states are visible via NOVA. No
+silent data loss; server-authoritative LWW applies to concurrent edits.
+- **Security**: self-hosted assets only, strict CSP, CSRF/origin checks on writes,
+sanitized markdown, sandboxed PDFs, safe download headers, no remote calls from
+LibreWolf; public read is intentional, writes always require a valid session.
+
+### 2.10 Crew sidekicks — NOVA, ORBIT, ATLAS
+
+Small functional companions borrowed from `error.dbt.corp` (DEBICLOUD Mission Control),
+never decoration and never blocking content:
+
+| Mascot | Role | Where it lives | Cheap state reactions |
+|---|---|---|---|
+| **ORBIT** | Navigator | Empty state, breadcrumb/trail, Atlas/minimap corner, tour/follow mode | Points to ghost node on first run; glides along the camera arc; click opens Atlas |
+| **NOVA** | Systems Engineer | Login popover, save/sync, reconnect, write rejection, maintenance, upload progress | Commit stamp/ack pulse, calm reconnect pose, friendly error state; click opens system status |
+| **ATLAS** | Crew Agent | „Frag den Mindspace" bar, agent activity stream, citation chips, ghost suggestions | Pulses while agent reads, flies marker to cited node, thinking/suggested/done poses; click opens Ask bar |
+
+- Assets: simplified/compressed brand-approved SVG/WebP sprites derived from the error
+atlas (≤ ~10 KB each, ≤ ~30 KB total); loaded lazily, never giant inline SVG parsed on
+the main thread.
+- Motion: wrapper `transform`/`opacity` only, 2–3-keyframe blink/bob loops (6–12 s),
+paused off-screen, static under `prefers-reduced-motion`; no continuous JS timers.
+- Size ≤48 px, hit target ≥44 px only on the active control, accessible label and
+keyboard equivalent; decorative copies `aria-hidden`; global „Crew an/aus" toggle in
+the HUD persisted per user; German captions; mascots never carry sole status meaning.
+
+### 2.11 AI-native canvas (hooks for §6, ATLAS)
+
+- **Ask bar** in the palette/HUD: „Frag den Mindspace" — grounded answers based on node
+titles/content with citation chips; clicking a citation flies the camera to the source
+node. Streaming response via `fetch` `ReadableStream` (POST), not `EventSource`.
+- **Non-destructive suggestions**: agent proposes ghost cards/halos or a summary node
+(„Verbinde/vergleiche Auswahl"); user accepts or dismisses; nothing mutates silently.
+Accepted or agent-authored changes go through the normal write queue, are attributed
+and visibly pending until acknowledged.
+- **Agent presence**: ATLAS represents the agent's activity stream; an optional
+follow-agent toggle lets the camera follow its reading/editing; all agent edits are
+attributed, reversible via undo/trash and subject to the same validation limits.
+- If `OPENAPI_AGENT_*` is not configured, AI controls hide/disable gracefully; full-text
+search still works. Agent permissions/endpoint detail belong to §6.
+
+### 2.12 Accessibility
+
+- Canvas container is a labelled region with a concise text summary; a visually hidden
+**semantic tree mirror** (nested lists / `role="tree"`) follows the same filtered tree
+so screen-reader users can navigate, search and act without spatial vision.
+- Full keyboard operation: arrows focus parent/children/siblings, `Enter` opens,
+`Esc` steps back, `N` creates, `+`/`-` zoom, keys pan; move/reorder/into-parent have
+keyboard commands (no drag-only operations, WCAG 2.2 2.5.7); visible focus never
+obscured; dialogs/popovers have names, focus return and traps.
+- `aria-live` announcements for remote changes, uploads, AI suggestions and undo/trash
+actions; contrast ≥4.5:1; kind and presence shown by icon/shape/label as well as
+colour; 44×44 px targets; reduced-motion and reduced-transparency respected; crew
+labels and off switch; all UI text German. Target WCAG 2.2 AA / BFSG-ready.
+
+### 2.13 Firefox, LibreWolf and baseline compatibility
+
+- Target minimum: Firefox ESR 128+ and LibreWolf on Windows 10/11 and Linux, 1366×768
+or 1080p, integrated graphics or software rendering. No WebGL, no mandatory
+`backdrop-filter`, no Chromium-only CSS or APIs; feature-detect View Transitions,
+Popover, `content-visibility`, OffscreenCanvas alternatives and degrade cleanly.
+- Native APIs relied on are available in Firefox: ES modules, Pointer Events,
+`EventSource`, Web Locks + BroadcastChannel, ResizeObserver/IntersectionObserver,
+`prefers-reduced-motion`, `prefers-reduced-transparency` where supported.
+- No external fonts, CDNs, telemetry or runtime network calls beyond same-origin
+application/API/OIDC routes; CSP self-only; works with LibreWolf privacy protections
+and strict same-origin cookies.
+- Release checks include the software-rendered 4-core/8 GB matrix and frame-time
+measurements from the Lite tier.
 
 ## 3. Mind-spaces and realtime push [plan]
 
 ### 3.1 Mind-spaces
 
-A mind-space is one tree with up to 255 roots, shared by many users at once. The
-application holds any number of spaces in one database (1.6); each space has its own
-RAM image, its own change-event sequence and its own subscribers. URLs carry the space:
-`/s/{space}`. Creating and naming spaces is an admin action (5).
+A mind-space is one tree with up to 255 roots, shared by many users at once. Every
+space is **publicly readable without authentication**; creating or modifying nodes,
+trash restore/purge, uploads and presence require an authenticated session (2.3, §5).
+The application holds any number of spaces in one database (1.6); each space has its
+own RAM image, change-event sequence and subscriber hub. URLs carry the space:
+`/s/{space}`; focus deep links are `/s/{space}/n/{node}`. Creating and naming spaces
+is an admin action (§5).
 
 ### 3.2 Server push: SSE
 
-Clients write with ordinary `POST`/`PATCH`/`DELETE` requests and read changes over one
-`EventSource` per tab at `GET /api/v1/s/{space}/events`. Push is one-directional,
-which is exactly what SSE is built for (auto-reconnect, `Last-Event-ID`, plain HTTP
-through proxies); the bidirectional traffic of Figma or Google Docs is what WebSockets
-are for, and the writes here are a few per minute per user.
+Reads are public; clients write with ordinary `POST`/`PATCH`/`DELETE` requests carrying
+the session cookie and read changes over **one `EventSource` per browser** (not per
+tab) at `GET /api/v1/s/{space}/events?since={seq}`. Push is one-directional, which is
+exactly what SSE is built for (auto-reconnect, `Last-Event-ID`, plain HTTP through
+proxies); writes here are a few per minute per user, so WebSockets are unnecessary.
 
-Per space a **hub** goroutine owns the subscriber set (no locks, register / unregister /
-publish through channels):
+- **Initial handoff**: `EventSource` cannot set custom headers and only sends
+`Last-Event-ID` automatically on reconnect; the initial cursor is therefore the
+`since` query parameter from the snapshot's `seq`. A gap older than the 1024-event ring
+receives a `reset` event and the client refetches the snapshot.
+- **Leader tab**: a browser tab elected with `navigator.locks` owns the EventSource and
+fans events to other tabs via `BroadcastChannel`; if it closes, another tab is elected;
+fallback is one EventSource per tab where Web Locks/BroadcastChannel are unavailable.
 
-- The event is serialized once; every subscriber gets the same byte slice.
-- Each subscriber has a small buffered channel; a full buffer evicts that subscriber
-  (the hub closes its channel, the browser reconnects) — one slow client never stalls
-  the others or the writer.
-- Every event carries the space's sequence number `seq`; a ring of the last 1024
-  events per space answers `Last-Event-ID`. A gap older than the ring gets a `reset`
-  event instead of silence: the client refetches the snapshot.
-- A comment heartbeat every 15 s keeps proxies and NATs open; headers:
-  `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`,
-  `X-Accel-Buffering: no`, flushed after every event.
+Per space a **hub** goroutine owns the subscriber set (register / unregister / publish
+through channels, no locks):
 
-Events: `hello` (you, users online, current `seq`), `node.upsert` (the whole node after
-the server normalized it), `node.delete`, `space.rename`, `presence`,
-`presence.leave`, `reset`. **Presence is ephemeral**: view and selection of a user,
-  sent by the client at most 10 times per second, relayed latest-wins, never stored,
-  never replayed; a client silent for 30 s is shown as gone.
+- The event is serialized once; every subscriber gets the same bytes.
+- Each subscriber has a small bounded channel; a full buffer evicts that subscriber
+(the hub closes its channel, the browser reconnects) — one slow client never stalls
+others or the writer.
+- Every event carries the space's sequence number `seq`; the ring of the last 1024
+events answers `Last-Event-ID`/`since`. A gap yields `reset` (refetch snapshot).
+- Heartbeat comment every 15 s keeps proxies/NATs open; headers:
+`Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`,
+`X-Accel-Buffering: no`, flushed after every event.
+- Reverse proxies must not buffer the stream (Caddy flushes SSE by itself,
+`flush_interval -1` forces it; nginx needs `proxy_buffering off`, HTTP/1.1 upstream and
+a raised read timeout). HTTP/2 matters: HTTP/1.1 allows only six connections per host
+across tabs.
 
-The reverse proxy must not buffer the stream (Caddy flushes `text/event-stream` by
-itself, `flush_interval -1` forces it; nginx needs `proxy_buffering off`, HTTP/1.1 to
-the upstream and a raised read timeout). Serving over HTTP/2 matters: HTTP/1.1
-allows a browser only six connections per host, across all tabs.
+Events: `hello` (you or anonymous, users online, current `seq`), `node.upsert` (whole
+node after server normalization), `node.delete`, `space.rename`, `trash.*`,
+`presence`, `presence.leave`, `reset`. The stream itself is public for anonymous
+readers; authenticated subscribers additionally see presence. **Presence is
+ephemeral**: view, selection, live cursor position, laser/reactions of authenticated
+users, sent at most ~20 Hz while moving, relayed latest-wins, never stored, never
+replayed; a client silent for 30 s is shown as gone. On session expiry/logout the
+client leaves presence and continues reading anonymously.
 
 ### 3.3 Writes and consistency
 
-1. The client applies its own change immediately and marks it pending.
-2. The write queue commits the batch, the RAM image is swapped.
-3. The hub publishes `node.upsert` with the server's result (final position, depth,
-   timestamps); the client reconciles and clears `pending`.
-4. Incoming events that touch one of the client's own pending changes are dropped
-   until its own acknowledgement arrives — the local change is the better guess.
+1. Writes require a valid session; anonymous attempts are rejected before optimistic
+   application and open the login popover (2.3).
+2. The client applies its own change immediately and marks it pending.
+3. The write queue commits the batch and swaps the RAM image.
+4. The hub publishes `node.upsert`/`node.delete`/`trash.*` with the server's result
+   (final position, depth, timestamps); the client reconciles and clears `pending`.
+5. Incoming events touching one of the client's own pending changes are dropped until
+   its acknowledgement arrives — the local change is the better guess; on rejection
+   the authoritative node is hydrated and an error toast shown (2.9).
 
 The server is the only authority and orders every change, so conflicting edits resolve
 per field, last write wins; a move under a full parent, a cycle or a 256th level is
 rejected with an error for that node. No CRDT, no operational transform: both exist
 for editing without a central authority, and there is one here.
 
-Snapshot on load: `GET /api/v1/s/{space}` returns every node of the space with the
-`seq` at that moment; the client opens the stream with that `seq` as `Last-Event-ID`, so
-no change is lost and none is applied twice.
+### 3.4 Snapshot, replay and scale
 
-## 4–6. Node API, auth, agent
+On load the client reads `GET /api/v1/s/{space}` (public). The default response is a
+streamed gzip-compressed NDJSON snapshot: a header line with space metadata, auth
+state hint and `seq`, then nodes depth-first (plus bookmarks); `Accept:
+application/json` returns one JSON object for small spaces. The header's `seq` seeds
+the stream via `?since={seq}` so no change is lost or applied twice.
 
-Not yet designed. §2 and §3 fix what the API must provide: node CRUD and move, content
-upload and download, snapshot, events, presence, search, spaces.
+The snapshot is streamed incrementally so large spaces do not block first paint; the
+client builds its RAM image as lines arrive and mounts only visible cards. The server
+caps snapshot response memory and relies on the RAM image; operator tooling can report
+space size in the HUD status popover (NOVA).
+
+### 3.5 Ephemeral realtime limits
+
+Presence, cursors, laser pointer and reactions are coalesced and rate-limited per
+connection (latest-wins; excess drops at the hub), authorized only for authenticated
+users, paused when the tab is hidden/idle, and never persisted. Anonymous readers get
+node/space change events and snapshot reads but do not appear in the user list. A
+slow subscriber is evicted, never waited for.
+
+## 4. Node API
+
+Not yet designed in endpoint detail. It must expose the public read paths (snapshot,
+events, node content/download, search, spaces) and authenticated write paths (node
+CRUD/move, upload, trash restore/purge, presence, space admin), with CSRF/origin checks,
+streaming snapshot, `?since={seq}` event cursor, and the error semantics in 2.9/3.3.
+
+## 5. Auth (OIDC) [plan]
+
+- **Authorization**: anonymous = read-only (all GET read paths, SSE read stream, public
+  search/Atlas/downloads); authenticated = create/modify/move/upload/delete/restore and
+  presence; admin = create/rename spaces and destructive admin actions via
+  `OIDC_ADMIN_GROUP`.
+- **Flow**: OIDC Authorization Code (state + nonce validated; PKCE supported/optional),
+  callback `/api/auth/callback`, login entry `/api/auth/login`, logout
+  `/api/auth/logout`, session probe `/api/auth/me`. Session cookie absolute 21 days,
+  HttpOnly, Secure, SameSite=Lax, signed (chrony's scheme); no silent renewal.
+- **UI**: read first; small top-right login chip/button when anonymous, avatar/menu
+  when logged in; login popover keeps the view/draft; 401 on write opens it without
+  losing work; logout drops presence and write rights while reading continues.
+- **Config**: canonical names in 2.3; provider label from `OIDC_PROVIDER_NAME`
+  (default Authelia), never hardcoded; all configured brand lines/logo (including
+  dark variant) rendered. `Makefile` and prod `mindstore.nix` must use the same names
+  and `/api/auth/callback` redirect URL.
+
+## 6. AI agent integration
+
+Not yet designed in endpoint detail. It uses `OPENAPI_AGENT_URL`, `OPENAPI_AGENT_TOKEN`
+and `OPENAPI_AGENT_MODEL`; the WebUI hooks are specified in 2.11 (ATLAS, Ask bar with
+streamed answers and citations, non-destructive ghost suggestions, attributed writes
+through the central write queue, graceful disabling when unconfigured).
