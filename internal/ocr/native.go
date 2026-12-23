@@ -9,7 +9,6 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
-	"sort"
 	"strings"
 	"sync"
 
@@ -292,5 +291,3 @@ func nativeOCR(data []byte) (string, error) {
 	}
 	return strings.Join(lines, "\n"), nil
 }
-
-var _ = sort.Strings

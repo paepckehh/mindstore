@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"log/slog"
 	"sync"
 	"time"
@@ -383,5 +382,3 @@ func nodeChangesOfType(typ string, nodes ...*Node) []Change {
 	}
 	return out
 }
-
-var _ = sql.ErrNoRows

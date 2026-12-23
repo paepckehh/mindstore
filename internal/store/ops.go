@@ -105,15 +105,6 @@ func validateBookmark(b *Bookmark) error {
 	return nil
 }
 
-func uuidArg(u uuid.UUID) any {
-	if u == uuid.Nil {
-		return nil
-	}
-	b := make([]byte, 16)
-	copy(b, u[:])
-	return b
-}
-
 func uuidPtrArg(u uuid.UUID) any {
 	if u == uuid.Nil {
 		return nil

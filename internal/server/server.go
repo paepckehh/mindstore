@@ -1,19 +1,13 @@
 package server
 
 import (
-	"context"
-	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
-	"net/mail"
 	"net/url"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -127,7 +121,13 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/admin/status", s.handleAdminStatus)
 	m.HandleFunc("POST /api/v1/admin/maintenance", s.handleAdminMaintenance)
 
-	m.Handle("GET /assets/", http.FileServer(http.FS(s.webFS)))
+	m.Handle("GET /assets/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".woff2") {
+			w.Header().Set("Content-Type", "font/woff2")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+		}
+		http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
+	}))
 	m.HandleFunc("GET /favicon.ico", s.handleFavicon)
 	m.HandleFunc("GET /", s.handleIndex)
 	m.HandleFunc("GET /s/{space}", s.handleIndex)
@@ -292,16 +292,6 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request, write bool
 	return sess, true
 }
 
-func validSessionEmail(sess *auth.Session) error {
-	if sess == nil || sess.Email == "" {
-		return errors.New("session email missing")
-	}
-	if _, err := mail.ParseAddress(sess.Email); err != nil {
-		return errors.New("invalid session email")
-	}
-	return nil
-}
-
 func (s *Server) spaceImage(w http.ResponseWriter, r *http.Request) (uuid.UUID, *store.Image, bool) {
 	space, err := uuid.Parse(r.PathValue("space"))
 	if err != nil {
@@ -383,14 +373,3 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(s.index)
 }
-
-func parseIntQuery(v string) int {
-	n, _ := strconv.Atoi(v)
-	return n
-}
-
-// ensure imports used across files in this package
-var _ = context.Background
-var _ = filepath.Join
-var _ = os.Stat
-var _ embed.FS

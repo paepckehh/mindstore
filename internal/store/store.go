@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -15,8 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
-
-	"paepcke.de/mindstore/internal/filestore"
 )
 
 //go:embed schema.sql
@@ -422,32 +419,6 @@ func sumFromBytes(b []byte) Sum {
 		copy(s[:], b)
 	}
 	return s
-}
-
-func sumHex(s Sum) string {
-	if s.IsZero() {
-		return ""
-	}
-	return hex.EncodeToString(s[:])
-}
-
-func sumFromHex(v string) Sum {
-	var s Sum
-	if v == "" {
-		return s
-	}
-	b, err := hex.DecodeString(v)
-	if err == nil && len(b) == len(s) {
-		copy(s[:], b)
-	}
-	return s
-}
-
-func parseSumStrict(v string) (Sum, error) {
-	if v == "" {
-		return Sum{}, nil
-	}
-	return filestore.ParseHex(v)
 }
 
 func (s *Store) BlobMeta(ctx context.Context, hash Sum) (int64, string, error) {

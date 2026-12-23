@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -258,9 +257,6 @@ func BuildFTSQuery(q string) string {
 	flush()
 	return strings.Join(terms, " AND ")
 }
-
-var _ = bytes.MinRead
-var _ = context.Background
 
 // FTSRowCount returns the number of rows currently held in the FTS5 index.
 func (s *Store) FTSRowCount(ctx context.Context) (int, error) {

@@ -339,7 +339,7 @@ func countPDFPages(data []byte) int {
 }
 
 func sanitizeAndOptimizePDF(ctx context.Context, data []byte) ([]byte, error) {
-	conf := model.NewDefaultConfiguration()
+	conf := model.NewStatelessConfiguration()
 	conf.Offline = true
 	conf.ValidationMode = model.ValidationRelaxed
 	conf.Optimize = true

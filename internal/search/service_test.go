@@ -130,3 +130,32 @@ func TestDeleteSubtreeRemovesAllFTSRows(t *testing.T) {
 		t.Fatalf("stale fts rows after subtree delete: %d err=%v", n, err)
 	}
 }
+
+func TestBookmarkURLSearchableWithoutEnrichment(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	fs, err := filestore.New(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	op := &store.Op{Type: store.OpCreateNode, Space: store.DefaultSpaceID, Actor: "alice@example.com",
+		Title: "Link", Kind: store.KindBookmark, Bookmark: &store.Bookmark{URL: "https://example.org/uniqueurlwort/path"}}
+	if err := st.Do(ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(st, fs, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := st.SearchFTS(ctx, store.DefaultSpaceID, store.BuildFTSQuery("uniqueurlwort"), store.SearchFilter{}, 20)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("bookmark url not indexed: %+v err=%v", hits, err)
+	}
+}

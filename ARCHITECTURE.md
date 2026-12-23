@@ -326,8 +326,8 @@ Delete is recoverable by default:
   index terms. The API accepts `index_text` on create/patch; it is never serialized into
   snapshots.
 - `internal/search` maintains the `node_fts` FTS5 virtual table (`unicode61`,
-  `remove_diacritics 2`) over title, subtitle, Markdown body and decompressed
-  `index_text`. At startup it rebuilds the index from RAM images/file store and then
+  `remove_diacritics 2`) over title, subtitle, Markdown body, bookmark URL and
+  decompressed `index_text`. At startup it rebuilds the index from RAM images/file store and then
   follows committed store change listeners; updates/deletes are batched through the
   central write queue (`OpIndexNode`/`OpDeleteIndex`/`OpResetIndex`, which skip image
   reload and event publication). `WaitIdle` makes searches deterministic after writes.

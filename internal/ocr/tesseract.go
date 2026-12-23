@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -62,5 +61,3 @@ func tesseractOCR(ctx context.Context, bin string, data []byte, media, lang stri
 	}
 	return text, nil
 }
-
-var _ = filepath.Ext

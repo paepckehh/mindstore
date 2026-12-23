@@ -1017,3 +1017,14 @@ func TestPutContentReplacesSupplementalIndexText(t *testing.T) {
 		t.Fatalf("new markdown not searchable: %v", sr3)
 	}
 }
+
+func TestEmbeddedFontMimeType(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	resp := doReq(t, "GET", e.httpS.URL+"/assets/fonts/open-sans-regular.woff2", nil, nil, false, "")
+	resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "font/woff2" {
+		t.Fatalf("font status=%d content-type=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+}
