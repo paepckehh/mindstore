@@ -73,3 +73,23 @@ func TestPersistedSessionKey(t *testing.T) {
 		t.Fatalf("session key perms: %v %v", fi, err)
 	}
 }
+
+func TestOCRConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MINDSTORE_DB_DIR", dir)
+	t.Setenv("MINDSTORE_SESSION_KEY", "01234567890123456789012345678901")
+	t.Setenv("OPENAI_OCR_URL", "https://ocr.example.com/v1/")
+	t.Setenv("OPENAI_OCR_TOKEN", "secret")
+	t.Setenv("OPENAI_OCR_MODEL", "vision-1")
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.OCRConfigured() || c.OCRURL != "https://ocr.example.com/v1" || c.OCRToken != "secret" || c.OCRModel != "vision-1" {
+		t.Fatalf("ocr config: %+v", c)
+	}
+	t.Setenv("OPENAI_OCR_URL", "not-a-url")
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("invalid OCR URL accepted")
+	}
+}

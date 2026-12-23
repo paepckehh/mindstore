@@ -405,3 +405,27 @@ a{color:var(--cyan)}
 .palette-item .item-title mark{font-weight:650}
 .palette-meta-line{display:flex;align-items:center;gap:6px;padding:8px 12px;font-size:11px;color:var(--ink-dim);border-bottom:1px solid rgba(196,181,253,.08)}
 .palette-meta-line strong{color:var(--ink)}
+
+/* Checkin progress dialog */
+.checkin-panel{position:fixed;right:16px;bottom:96px;z-index:76;width:min(400px,calc(100vw - 24px));max-height:min(60vh,520px);padding:12px;display:flex;flex-direction:column;gap:8px;overflow:hidden}
+.checkin-head{display:flex;align-items:center;gap:8px;font-size:13px}
+.checkin-head strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.checkin-icon{color:var(--signal);font-size:16px}
+.checkin-icon.running{animation:checkin-spin 1.4s linear infinite}
+.checkin-icon.done{color:var(--emerald)}
+.checkin-icon.error{color:var(--danger)}
+@keyframes checkin-spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.checkin-icon.running{animation:none}}
+.checkin-progress{font-size:11px;color:var(--ink-dim);font-variant-numeric:tabular-nums;flex:none}
+.checkin-bar{height:5px;border-radius:99px;background:var(--lift-08);overflow:hidden}
+.checkin-bar-fill{height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,var(--violet),var(--signal));transition:width .2s ease}
+.checkin-steps{list-style:none;margin:0;padding:0 2px 2px;overflow:auto;display:flex;flex-direction:column;gap:6px}
+.checkin-step{display:flex;align-items:flex-start;gap:8px;font-size:12px}
+.checkin-step .st-icon{width:18px;height:18px;display:grid;place-items:center;border-radius:50%;font-size:11px;flex:none;background:var(--lift-07);color:var(--ink-dim)}
+.checkin-step.done .st-icon{background:rgba(110,231,183,.18);color:var(--emerald)}
+.checkin-step.running .st-icon{background:rgba(240,171,252,.18);color:var(--signal)}
+.checkin-step.error .st-icon{background:rgba(251,113,133,.18);color:var(--danger)}
+.checkin-step .st-main{min-width:0}
+.checkin-step .st-label{font-weight:600;color:var(--ink)}
+.checkin-step .st-detail{color:var(--ink-dim);font-size:11px;word-break:break-word}
+.checkin-step .st-why{color:var(--ink-faint);font-size:10px}

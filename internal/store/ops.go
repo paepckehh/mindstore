@@ -221,15 +221,15 @@ func faviconMedia(v string) string {
 	return v
 }
 
-func addBlobRef(tx *sql.Tx, sum Sum, size int64, media string, now int64) error {
+func addBlobRef(tx *sql.Tx, sum Sum, size int64, media, encoding string, now int64) error {
 	if sum.IsZero() {
 		return nil
 	}
 	if size < 0 {
 		size = 0
 	}
-	_, err := tx.Exec(`INSERT INTO blobs(hash, size, media_type, refcount, created_at) VALUES(?,?,?,1,?)
-		ON CONFLICT(hash) DO UPDATE SET refcount = refcount + 1`, sum[:], size, media, now)
+	_, err := tx.Exec(`INSERT INTO blobs(hash, size, media_type, encoding, refcount, created_at) VALUES(?,?,?,?,1,?)
+		ON CONFLICT(hash) DO UPDATE SET refcount = refcount + 1`, sum[:], size, media, encoding, now)
 	return err
 }
 
@@ -407,7 +407,7 @@ func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	}
 	nowN := now.UnixNano()
 	if !op.Content.IsZero() {
-		if err := addBlobRef(tx, op.Content, op.ContentSize, op.ContentMediaType, nowN); err != nil {
+		if err := addBlobRef(tx, op.Content, op.ContentSize, op.ContentMediaType, op.ContentEncoding, nowN); err != nil {
 			return nil, err
 		}
 	}
@@ -425,7 +425,7 @@ func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 			bm.CheckedAt = now
 		}
 		if !bm.Favicon.IsZero() {
-			if err := addBlobRef(tx, bm.Favicon, 0, faviconMedia(op.FaviconMedia), nowN); err != nil {
+			if err := addBlobRef(tx, bm.Favicon, 0, faviconMedia(op.FaviconMedia), "", nowN); err != nil {
 				return nil, err
 			}
 		}
@@ -466,7 +466,7 @@ func opUpdateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	index := old.Index
 	nowN := now.UnixNano()
 	if op.SetContent && op.Content != old.Content && !op.Content.IsZero() {
-		if err := addBlobRef(tx, op.Content, op.ContentSize, op.ContentMediaType, nowN); err != nil {
+		if err := addBlobRef(tx, op.Content, op.ContentSize, op.ContentMediaType, op.ContentEncoding, nowN); err != nil {
 			return nil, err
 		}
 	}
@@ -500,7 +500,7 @@ func opUpdateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 			newFavicon = op.Bookmark.Favicon
 		}
 		if oldFavicon != newFavicon && !newFavicon.IsZero() {
-			if err := addBlobRef(tx, newFavicon, 0, faviconMedia(op.FaviconMedia), nowN); err != nil {
+			if err := addBlobRef(tx, newFavicon, 0, faviconMedia(op.FaviconMedia), "", nowN); err != nil {
 				return nil, err
 			}
 		}

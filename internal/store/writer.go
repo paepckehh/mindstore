@@ -45,6 +45,7 @@ type Op struct {
 	Content          Sum
 	ContentSize      int64
 	ContentMediaType string
+	ContentEncoding  string
 	SetTitle         bool
 	SetSubtitle      bool
 	SetContent       bool

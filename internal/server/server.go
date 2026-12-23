@@ -22,9 +22,11 @@ import (
 
 	"paepcke.de/mindstore/internal/agent"
 	"paepcke.de/mindstore/internal/auth"
+	"paepcke.de/mindstore/internal/checkin"
 	"paepcke.de/mindstore/internal/config"
 	"paepcke.de/mindstore/internal/enrich"
 	"paepcke.de/mindstore/internal/filestore"
+	"paepcke.de/mindstore/internal/ocr"
 	"paepcke.de/mindstore/internal/realtime"
 	"paepcke.de/mindstore/internal/search"
 	"paepcke.de/mindstore/internal/store"
@@ -44,6 +46,8 @@ type Server struct {
 	agent   *agent.Client
 	search  *search.Service
 	enrich  *enrich.Service
+	ocr     *ocr.Engine
+	checkin *checkin.Processor
 	logger  *slog.Logger
 	started time.Time
 	webFS   fs.FS
@@ -59,7 +63,7 @@ type rateBucket struct {
 	last   time.Time
 }
 
-func New(cfg *config.Config, st *store.Store, fst *filestore.Store, a *auth.Auth, hubs *realtime.Manager, ag *agent.Client, idx *search.Service, enr *enrich.Service, logger *slog.Logger) (*Server, error) {
+func New(cfg *config.Config, st *store.Store, fst *filestore.Store, a *auth.Auth, hubs *realtime.Manager, ag *agent.Client, idx *search.Service, enr *enrich.Service, ocrEngine *ocr.Engine, logger *slog.Logger) (*Server, error) {
 	if cfg == nil || st == nil || fst == nil || a == nil || hubs == nil || logger == nil {
 		return nil, errors.New("server: missing dependency")
 	}
@@ -72,7 +76,8 @@ func New(cfg *config.Config, st *store.Store, fst *filestore.Store, a *auth.Auth
 		return nil, fmt.Errorf("webui index: %w", err)
 	}
 	s := &Server{
-		cfg: cfg, st: st, fs: fst, auth: a, hubs: hubs, agent: ag, search: idx, enrich: enr, logger: logger,
+		cfg: cfg, st: st, fs: fst, auth: a, hubs: hubs, agent: ag, search: idx, enrich: enr, ocr: ocrEngine,
+		checkin: checkin.New(ocrEngine), logger: logger,
 		started: time.Now(), webFS: sub, index: index, pres: map[string]*rateBucket{},
 	}
 	s.mux = http.NewServeMux()
@@ -335,6 +340,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"login_available": s.auth.Configured(),
 		},
 		"agent_enabled": agentEnabled,
+		"ocr": map[string]any{
+			"llm_configured": s.cfg.OCRConfigured(),
+			"engines":        s.ocr.Status(),
+		},
 		"default_space": store.DefaultSpaceID,
 		"repo":          s.cfg.Repo,
 		"auth":          s.auth.Me(sess),

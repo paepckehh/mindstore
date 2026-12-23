@@ -17,6 +17,7 @@ import (
 	"paepcke.de/mindstore/internal/config"
 	"paepcke.de/mindstore/internal/enrich"
 	"paepcke.de/mindstore/internal/filestore"
+	"paepcke.de/mindstore/internal/ocr"
 	"paepcke.de/mindstore/internal/realtime"
 	"paepcke.de/mindstore/internal/search"
 	"paepcke.de/mindstore/internal/server"
@@ -77,7 +78,10 @@ func main() {
 	}
 	enr := enrich.New(st, fst, logger, false)
 	enr.Start(rootCtx)
-	srv, err := server.New(cfg, st, fst, a, hubs, ag, idx, enr, logger)
+	ocrEngine := ocr.New(ocr.Config{
+		LLMURL: cfg.OCRURL, LLMToken: cfg.OCRToken, LLMModel: cfg.OCRModel, Lang: cfg.OCRLang,
+	})
+	srv, err := server.New(cfg, st, fst, a, hubs, ag, idx, enr, ocrEngine, logger)
 	if err != nil {
 		logger.Error("server setup failed", "error", err)
 		os.Exit(1)
@@ -104,6 +108,7 @@ func main() {
 		"auth_provider", cfg.OIDCProviderName,
 		"auth_configured", a.Configured(),
 		"agent_configured", ag != nil,
+		"ocr", ocrEngine.Status(),
 		"debug", cfg.Debug)
 	select {
 	case err := <-serveErr:

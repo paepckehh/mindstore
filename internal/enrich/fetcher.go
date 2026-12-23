@@ -169,6 +169,8 @@ type PageData struct {
 	Title       string
 	Description string
 	Keywords    string
+	Headings    []string
+	Links       []string
 	Icons       []IconLink
 	BaseURL     string
 }
@@ -224,7 +226,9 @@ func ParsePage(rawURL string, body []byte) PageData {
 	pd := PageData{BaseURL: rawURL}
 	z := html.NewTokenizer(bytes.NewReader(body))
 	inTitle := false
+	headingTag := ""
 	var titleBuf strings.Builder
+	var headingBuf strings.Builder
 	for {
 		tt := z.Next()
 		if tt == html.ErrorToken {
@@ -256,6 +260,17 @@ func ParsePage(rawURL string, body []byte) PageData {
 					}
 				case name == "keywords":
 					pd.Keywords = content
+				}
+			case "h1", "h2", "h3":
+				headingTag = strings.ToLower(tok.Data)
+				headingBuf.Reset()
+			case "a":
+				if href := attr(tok, "href"); href != "" {
+					if abs := resolveURL(pd.BaseURL, href); abs != "" {
+						if len(pd.Links) < 80 {
+							pd.Links = append(pd.Links, abs)
+						}
+					}
 				}
 			case "link":
 				rel := strings.ToLower(attr(tok, "rel"))
@@ -302,9 +317,20 @@ func ParsePage(rawURL string, body []byte) PageData {
 			if inTitle {
 				titleBuf.WriteString(tok.Data)
 			}
+			if headingTag != "" {
+				headingBuf.WriteString(tok.Data)
+			}
 		case html.EndTagToken:
-			if strings.EqualFold(tok.Data, "title") {
+			name := strings.ToLower(tok.Data)
+			if name == "title" {
 				inTitle = false
+			}
+			if headingTag != "" && name == headingTag {
+				if h := strings.Join(strings.Fields(headingBuf.String()), " "); h != "" && len(pd.Headings) < 20 {
+					pd.Headings = append(pd.Headings, h)
+				}
+				headingTag = ""
+				headingBuf.Reset()
 			}
 		}
 	}

@@ -33,7 +33,7 @@ func TestEmbeddedAssetsPresentAndLocal(t *testing.T) {
 	}
 	index, _ := fs.ReadFile(FS, "static/index.html")
 	html := string(index)
-	for _, want := range []string{`id="scene"`, `id="stage"`, `id="palette"`, `id="find-bar"`, `id="find-input"`, `id="atlas"`, `id="trash-panel"`, `id="ask-panel"`, `id="semantic-tree"`, `id="login-popover"`, `role="tree"`, `aria-live`, `/assets/app.js`, `/assets/app.css`} {
+	for _, want := range []string{`id="scene"`, `id="stage"`, `id="palette"`, `id="find-bar"`, `id="find-input"`, `id="checkin-panel"`, `id="checkin-steps"`, `id="atlas"`, `id="trash-panel"`, `id="ask-panel"`, `id="semantic-tree"`, `id="login-popover"`, `role="tree"`, `aria-live`, `/assets/app.js`, `/assets/app.css`} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html missing %s", want)
 		}
@@ -122,7 +122,7 @@ func TestNoForbiddenPatterns(t *testing.T) {
 	t.Parallel()
 	js, _ := fs.ReadFile(FS, "static/assets/app.js")
 	s := string(js)
-	for _, want := range []string{"connectRealtime", "renderMarkdown", "X-Mindstore-CSRF", "prefers-reduced-motion", "open", "aria-live", "appendHighlighted", "stepFind", "btn-theme"} {
+	for _, want := range []string{"connectRealtime", "renderMarkdown", "X-Mindstore-CSRF", "prefers-reduced-motion", "open", "aria-live", "appendHighlighted", "stepFind", "btn-theme", "uploadFileWithProgress", "updateCheckinStep"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("app.js missing %s", want)
 		}

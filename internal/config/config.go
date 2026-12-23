@@ -36,6 +36,10 @@ type Config struct {
 	AgentURL         string
 	AgentToken       string
 	AgentModel       string
+	OCRURL           string
+	OCRToken         string
+	OCRModel         string
+	OCRLang          string
 	Repo             string
 	Debug            bool
 }
@@ -65,13 +69,17 @@ func FromEnv() (*Config, error) {
 		AgentURL:         strings.TrimRight(os.Getenv("OPENAPI_AGENT_URL"), "/"),
 		AgentToken:       os.Getenv("OPENAPI_AGENT_TOKEN"),
 		AgentModel:       env("OPENAPI_AGENT_MODEL", "latest"),
+		OCRURL:           strings.TrimRight(os.Getenv("OPENAI_OCR_URL"), "/"),
+		OCRToken:         os.Getenv("OPENAI_OCR_TOKEN"),
+		OCRModel:         env("OPENAI_OCR_MODEL", "latest"),
+		OCRLang:          os.Getenv("MINDSTORE_OCR_LANG"),
 		Repo:             os.Getenv("MINDSTORE_REPO"),
 		Debug:            os.Getenv("DEBUG") == "true" || os.Getenv("DEBUG") == "1",
 	}
 	if host, _, err := net.SplitHostPort(c.BindAddr); err != nil || host == "" {
 		return nil, fmt.Errorf("invalid BIND_ADDR %q", c.BindAddr)
 	}
-	for name, raw := range map[string]string{"OIDC_ISSUER": c.OIDCIssuer, "OIDC_REDIRECT_URL": c.OIDCRedirectURL, "BRAND_LOGO_URL": c.BrandLogoURL, "BRAND_LOGO_DARK_URL": c.BrandLogoDarkURL, "BRAND_VENDOR_URL": c.BrandVendorURL, "OPENAPI_AGENT_URL": c.AgentURL} {
+	for name, raw := range map[string]string{"OIDC_ISSUER": c.OIDCIssuer, "OIDC_REDIRECT_URL": c.OIDCRedirectURL, "BRAND_LOGO_URL": c.BrandLogoURL, "BRAND_LOGO_DARK_URL": c.BrandLogoDarkURL, "BRAND_VENDOR_URL": c.BrandVendorURL, "OPENAPI_AGENT_URL": c.AgentURL, "OPENAI_OCR_URL": c.OCRURL} {
 		if raw == "" {
 			continue
 		}
@@ -130,5 +138,6 @@ func (c *Config) OIDCConfigured() bool {
 	return c.OIDCIssuer != "" && c.OIDCClientID != "" && c.OIDCRedirectURL != ""
 }
 func (c *Config) AgentConfigured() bool { return c.AgentURL != "" }
+func (c *Config) OCRConfigured() bool   { return c.OCRURL != "" }
 func (c *Config) SecureCookies() bool   { return strings.HasPrefix(c.OIDCRedirectURL, "https://") }
 func (c *Config) SessionKeyHex() string { return hex.EncodeToString(c.SessionKey) }

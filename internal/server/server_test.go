@@ -7,6 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	imgenc "image/png"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -23,12 +26,18 @@ import (
 
 	"paepcke.de/mindstore/internal/agent"
 	"paepcke.de/mindstore/internal/auth"
+	"paepcke.de/mindstore/internal/checkin"
 	"paepcke.de/mindstore/internal/config"
 	"paepcke.de/mindstore/internal/enrich"
 	"paepcke.de/mindstore/internal/filestore"
+	"paepcke.de/mindstore/internal/ocr"
 	"paepcke.de/mindstore/internal/realtime"
 	"paepcke.de/mindstore/internal/search"
 	"paepcke.de/mindstore/internal/store"
+
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/basicfont"
+	"golang.org/x/image/math/fixed"
 )
 
 type testEnv struct {
@@ -86,7 +95,7 @@ func newTestEnv(t *testing.T, withAgent bool) *testEnv {
 		_ = ag
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv, err := New(cfg, st, fs, a, hubs, nil, idx, nil, logger)
+	srv, err := New(cfg, st, fs, a, hubs, nil, idx, nil, nil, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -694,7 +703,7 @@ func TestAskStreamingAndAgentErrors(t *testing.T) {
 	r.Body.Close()
 	// configure agent
 	ag, _ := agent.New(agent.Config{URL: upstream.URL, Token: "tok", Model: "m"})
-	srv2, err := New(e.cfg, e.st, e.fs, e.auth, e.hubs, ag, e.srv.search, e.srv.enrich, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv2, err := New(e.cfg, e.st, e.fs, e.auth, e.hubs, ag, e.srv.search, e.srv.enrich, e.srv.ocr, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -859,5 +868,124 @@ func TestBookmarkFaviconUploadFetchAndServe(t *testing.T) {
 	gr2.Body.Close()
 	if gr2.StatusCode != 200 || !strings.Contains(gr2.Header.Get("Content-Type"), "svg") {
 		t.Fatalf("fetched favicon headers: %d %v", gr2.StatusCode, gr2.Header)
+	}
+}
+
+func progressUpload(t *testing.T, target string, cookie *http.Cookie, fields map[string]string, file []byte, filename string) ([]map[string]any, map[string]any) {
+	t.Helper()
+	resp := uploadForm(t, target, cookie, fields, file, filename, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("progress upload status %d: %s", resp.StatusCode, b)
+	}
+	var events []map[string]any
+	var node map[string]any
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 2<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("bad ndjson %q: %v", line, err)
+		}
+		events = append(events, ev)
+		if ev["type"] == "node" {
+			node, _ = ev["node"].(map[string]any)
+		}
+		if ev["type"] == "error" {
+			t.Fatalf("progress error: %v", ev)
+		}
+	}
+	if node == nil {
+		t.Fatalf("no node event in %v", events)
+	}
+	return events, node
+}
+
+func renderServerTestPNG(t *testing.T, text string) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 420, 48))
+	for y := 0; y < 48; y++ {
+		for x := 0; x < 420; x++ {
+			img.SetRGBA(x, y, color.RGBA{255, 255, 255, 255})
+		}
+	}
+	d := font.Drawer{Dst: img, Src: image.Black, Face: basicfont.Face7x13, Dot: fixed.P(10, 28)}
+	d.DrawString(text)
+	var buf bytes.Buffer
+	if err := imgenc.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestUploadProgressCompressionOCRAndIndex(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	eng := ocr.New(ocr.Config{DisableTesseract: true})
+	e.srv.ocr = eng
+	e.srv.checkin = checkin.New(eng)
+	e.startHTTP(t)
+	c := e.cookie(t, "alice@example.com", false)
+	base := e.httpS.URL + "/api/v1/s/" + store.DefaultSpaceID.String()
+
+	mdText := strings.Repeat("Langer komprimierbarer Markdown Inhalt für den Index. ", 40)
+	events, node := progressUpload(t, base+"/upload?progress=ndjson", c, map[string]string{"title": "Doku"}, []byte(mdText), "doku.md")
+	if len(events) < 4 {
+		t.Fatalf("expected progress steps: %v", events)
+	}
+	hasZstdStep := false
+	for _, ev := range events {
+		if ev["type"] == "step" && ev["id"] == "compress" && ev["status"] == "done" && strings.Contains(fmt.Sprint(ev["detail"])+fmt.Sprint(ev["why"]), "zstd") {
+			hasZstdStep = true
+		}
+	}
+	if !hasZstdStep {
+		t.Fatalf("missing zstd compress step: %v", events)
+	}
+	id := node["id"].(string)
+	hashStr, _ := node["content_hash"].(string)
+	sum, err := filestore.ParseHex(hashStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := e.st.BlobInfo(context.Background(), sum)
+	if err != nil || info.Encoding != "zstd" {
+		t.Fatalf("blob encoding = %q err=%v", info.Encoding, err)
+	}
+	cr := doReq(t, "GET", base+"/nodes/"+id+"/content", nil, nil, false, "")
+	gotBody, _ := io.ReadAll(cr.Body)
+	cr.Body.Close()
+	if string(gotBody) != mdText {
+		t.Fatalf("decoded markdown differs: %d vs %d", len(gotBody), len(mdText))
+	}
+	sr := readJSON(t, doReq(t, "GET", base+"/search?q=komprimierbarer&kind=2", nil, nil, false, ""))
+	if len(sr["results"].([]any)) != 1 {
+		t.Fatalf("compressed markdown not searchable: %v", sr)
+	}
+
+	// Image upload with OCR progress and searchable index field.
+	events2, node2 := progressUpload(t, base+"/upload?progress=ndjson", c, map[string]string{"title": "Scan"}, renderServerTestPNG(t, "HELLO 123"), "scan.png")
+	hasOCR := false
+	for _, ev := range events2 {
+		if ev["type"] == "step" && ev["id"] == "ocr" && ev["status"] == "done" && strings.Contains(fmt.Sprint(ev["detail"]), "native") {
+			hasOCR = true
+		}
+	}
+	if !hasOCR {
+		t.Fatalf("missing OCR step: %v", events2)
+	}
+	_ = node2
+	sr2 := readJSON(t, doReq(t, "GET", base+"/search?q=HELLO", nil, nil, false, ""))
+	if len(sr2["results"].([]any)) != 1 {
+		t.Fatalf("OCR text not searchable: %v", sr2)
+	}
+	sr3 := readJSON(t, doReq(t, "GET", base+"/search?q=123", nil, nil, false, ""))
+	if len(sr3["results"].([]any)) != 1 {
+		t.Fatalf("OCR digits not searchable: %v", sr3)
 	}
 }

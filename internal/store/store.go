@@ -45,6 +45,10 @@ var migrations = []migration{
 		)`)
 		return err
 	}},
+	{version: 3, apply: func(tx *sql.Tx) error {
+		_, err := tx.Exec(`ALTER TABLE blobs ADD COLUMN encoding TEXT NOT NULL DEFAULT ''`)
+		return err
+	}},
 }
 
 type spaceSlot struct {
@@ -445,14 +449,9 @@ func parseSumStrict(v string) (Sum, error) {
 }
 
 func (s *Store) BlobMeta(ctx context.Context, hash Sum) (int64, string, error) {
-	if hash.IsZero() {
-		return 0, "", ErrNotFound
+	info, err := s.BlobInfo(ctx, hash)
+	if err != nil {
+		return 0, "", err
 	}
-	var size int64
-	var media string
-	err := s.readerDB.QueryRowContext(ctx, `SELECT size, media_type FROM blobs WHERE hash = ?`, hash[:]).Scan(&size, &media)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, "", ErrNotFound
-	}
-	return size, media, err
+	return info.Size, info.MediaType, nil
 }

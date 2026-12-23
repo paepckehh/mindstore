@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime"
@@ -20,6 +22,7 @@ import (
 	"github.com/google/uuid"
 
 	"paepcke.de/mindstore/internal/agent"
+	"paepcke.de/mindstore/internal/checkin"
 	"paepcke.de/mindstore/internal/enrich"
 	"paepcke.de/mindstore/internal/filestore"
 	"paepcke.de/mindstore/internal/realtime"
@@ -260,7 +263,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			match = "subtitle"
 			excerpt = n.Subtitle
 		} else if n.Kind == store.KindMarkdown && !n.Content.IsZero() {
-			if b, err := s.fs.ReadAll(n.Content, 256<<10); err == nil {
+			if b, _, err := s.st.ReadContent(r.Context(), s.fs, n.Content, 256<<10); err == nil {
 				text := string(b)
 				if idx := strings.Index(strings.ToLower(text), q); idx >= 0 {
 					match = "content"
@@ -440,7 +443,8 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		}
 	case req.Markdown != nil:
 		if *req.Markdown != "" {
-			sum, size, err := s.fs.PutBytes([]byte(*req.Markdown))
+			stored, enc := store.CompressTextContent([]byte(*req.Markdown))
+			sum, size, err := s.fs.PutBytes(stored)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "store content failed")
 				return
@@ -448,6 +452,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 			op.Content = sum
 			op.ContentSize = size
 			op.ContentMediaType = "text/markdown; charset=utf-8"
+			op.ContentEncoding = enc
 		}
 		if req.Kind == nil {
 			kind = store.KindMarkdown
@@ -457,7 +462,8 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		}
 	case req.Text != "":
 		kind = store.KindMarkdown
-		sum, size, err := s.fs.PutBytes([]byte(req.Text))
+		stored, enc := store.CompressTextContent([]byte(req.Text))
+		sum, size, err := s.fs.PutBytes(stored)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "store content failed")
 			return
@@ -465,6 +471,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		op.Content = sum
 		op.ContentSize = size
 		op.ContentMediaType = "text/markdown; charset=utf-8"
+		op.ContentEncoding = enc
 		if op.Title == "" {
 			op.Title = defaultTitleFromText(req.Text)
 		}
@@ -482,8 +489,11 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		if st, err := s.fs.Size(sum); err == nil {
 			op.ContentSize = st
 		}
-		if _, mt, err := s.st.BlobMeta(r.Context(), sum); err == nil && mt != "" {
-			op.ContentMediaType = mt
+		if info, err := s.st.BlobInfo(r.Context(), sum); err == nil {
+			if info.MediaType != "" {
+				op.ContentMediaType = info.MediaType
+			}
+			op.ContentEncoding = info.Encoding
 		}
 		if op.ContentMediaType == "" {
 			op.ContentMediaType = "application/octet-stream"
@@ -557,7 +567,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	} else if req.URL != nil {
 		op.SetBookmark = true
 		bm := &store.Bookmark{URL: *req.URL, CheckedAt: time.Now().UTC()}
-		if existing.Bookmark != nil {
+		if existing.Bookmark != nil && strings.TrimSpace(existing.Bookmark.URL) == strings.TrimSpace(*req.URL) {
 			bm.Favicon = existing.Bookmark.Favicon
 		}
 		op.Bookmark = bm
@@ -565,7 +575,8 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	if req.Markdown != nil {
 		op.SetContent = true
 		if *req.Markdown != "" {
-			sum, size, err := s.fs.PutBytes([]byte(*req.Markdown))
+			stored, enc := store.CompressTextContent([]byte(*req.Markdown))
+			sum, size, err := s.fs.PutBytes(stored)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "store content failed")
 				return
@@ -573,6 +584,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 			op.Content = sum
 			op.ContentSize = size
 			op.ContentMediaType = "text/markdown; charset=utf-8"
+			op.ContentEncoding = enc
 		}
 	}
 	if req.IndexText != nil {
@@ -620,15 +632,30 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer f.Close()
-		sum, size, err := s.fs.Put(f)
+		raw, err := io.ReadAll(io.LimitReader(f, maxUploadBody+1))
+		if err != nil || len(raw) > maxUploadBody {
+			writeErr(w, http.StatusBadRequest, "read file failed")
+			return
+		}
+		kind, media := detectFile(hdr.Filename, hdr.Header.Get("Content-Type"))
+		res, perr := s.checkin.Process(r.Context(), kind, media, raw, nil)
+		if perr != nil {
+			writeErr(w, http.StatusInternalServerError, "process content failed")
+			return
+		}
+		sum, size, err := s.fs.PutBytes(res.Data)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "store content failed")
 			return
 		}
-		_, media := detectFile(hdr.Filename, hdr.Header.Get("Content-Type"))
 		op.Content = sum
 		op.ContentSize = size
-		op.ContentMediaType = media
+		op.ContentMediaType = res.Media
+		op.ContentEncoding = res.Encoding
+		if res.IndexText != "" {
+			op.SetIndex = true
+			op.IndexText = res.IndexText
+		}
 	case strings.HasPrefix(ct, "application/json"):
 		var req struct {
 			Markdown *string `json:"markdown"`
@@ -641,7 +668,8 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if *req.Markdown != "" {
-			sum, size, err := s.fs.PutBytes([]byte(*req.Markdown))
+			stored, enc := store.CompressTextContent([]byte(*req.Markdown))
+			sum, size, err := s.fs.PutBytes(stored)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "store content failed")
 				return
@@ -649,6 +677,7 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request) {
 			op.Content = sum
 			op.ContentSize = size
 			op.ContentMediaType = "text/markdown; charset=utf-8"
+			op.ContentEncoding = enc
 		}
 	default:
 		r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
@@ -658,7 +687,8 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(b) > 0 {
-			sum, size, err := s.fs.PutBytes(b)
+			stored, enc := store.CompressTextContent(b)
+			sum, size, err := s.fs.PutBytes(stored)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "store content failed")
 				return
@@ -666,6 +696,7 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request) {
 			op.Content = sum
 			op.ContentSize = size
 			op.ContentMediaType = "text/markdown; charset=utf-8"
+			op.ContentEncoding = enc
 		}
 	}
 	if err := s.st.Do(r.Context(), op); err != nil {
@@ -844,6 +875,10 @@ func (s *Server) handleEmptyTrash(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"purged": op.ResultCount})
 }
 
+func wantsProgress(r *http.Request) bool {
+	return r.URL.Query().Get("progress") == "ndjson" || strings.Contains(r.Header.Get("Accept"), "application/x-ndjson")
+}
+
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.requireWrite(w, r)
 	if !ok {
@@ -853,9 +888,42 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	progress := wantsProgress(r)
+	var send func(any) error
+	emit := func(st checkin.Step) {}
+	fail := func(status int, msg string) {
+		if progress {
+			if send != nil {
+				_ = send(map[string]any{"type": "error", "error": msg, "status": status})
+			}
+			return
+		}
+		writeErr(w, status, msg)
+	}
+	if progress {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		enc := json.NewEncoder(w)
+		send = func(v any) error {
+			if err := enc.Encode(v); err != nil {
+				return err
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return nil
+		}
+		emit = func(st checkin.Step) {
+			st.Type = "step"
+			_ = send(st)
+		}
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBody)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid multipart upload")
+		fail(http.StatusBadRequest, "invalid multipart upload")
 		return
 	}
 	if r.MultipartForm != nil {
@@ -863,7 +931,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	parent, err := parseUUID(r.FormValue("parent_id"))
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid parent id")
+		fail(http.StatusBadRequest, "invalid parent id")
 		return
 	}
 	pos64, _ := strconv.ParseUint(r.FormValue("pos"), 10, 16)
@@ -874,16 +942,34 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	file, hdr, fileErr := r.FormFile("file")
 	if fileErr == nil {
 		defer file.Close()
-		sum, size, err := s.fs.Put(file)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "store content failed")
+		emit(checkin.Step{ID: "receive", Label: "Datei empfangen", Status: "running"})
+		raw, rerr := io.ReadAll(io.LimitReader(file, maxUploadBody+1))
+		if rerr != nil || len(raw) > maxUploadBody {
+			emit(checkin.Step{ID: "receive", Label: "Datei empfangen", Status: "error", Detail: "Datei zu groß oder unlesbar"})
+			fail(http.StatusBadRequest, "read upload failed")
 			return
 		}
+		emit(checkin.Step{ID: "receive", Label: "Datei empfangen", Status: "done", Detail: fmt.Sprintf("%s · %d Bytes", hdr.Filename, len(raw)), Why: "Upload vollständig empfangen"})
 		kind, media := detectFile(hdr.Filename, hdr.Header.Get("Content-Type"))
+		emit(checkin.Step{ID: "detect", Label: "Dateityp erkennen", Status: "done", Detail: media, Why: hdr.Filename})
+		res, perr := s.checkin.Process(r.Context(), kind, media, raw, emit)
+		if perr != nil {
+			emit(checkin.Step{ID: "process", Label: "Aufbereiten", Status: "error", Detail: perr.Error()})
+			fail(http.StatusInternalServerError, "process upload failed")
+			return
+		}
+		sum, size, err := s.fs.PutBytes(res.Data)
+		if err != nil {
+			emit(checkin.Step{ID: "store", Label: "Datei speichern", Status: "error", Detail: "Filestore nicht verfügbar"})
+			fail(http.StatusInternalServerError, "store content failed")
+			return
+		}
 		op.Kind = kind
 		op.Content = sum
 		op.ContentSize = size
-		op.ContentMediaType = media
+		op.ContentMediaType = res.Media
+		op.ContentEncoding = res.Encoding
+		op.IndexText = res.IndexText
 		if op.Title == "" {
 			base := filepath.Base(hdr.Filename)
 			op.Title = truncateRunes(strings.TrimSuffix(base, filepath.Ext(base)), 256)
@@ -892,6 +978,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else if rawURL := strings.TrimSpace(r.FormValue("url")); rawURL != "" {
+		emit(checkin.Step{ID: "receive", Label: "Lesezeichen prüfen", Status: "running"})
 		op.Kind = store.KindBookmark
 		op.Bookmark = &store.Bookmark{URL: rawURL, CheckedAt: time.Now().UTC()}
 		if op.Title == "" {
@@ -901,28 +988,61 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				op.Title = "Lesezeichen"
 			}
 		}
+		emit(checkin.Step{ID: "receive", Label: "Lesezeichen prüfen", Status: "done", Detail: rawURL, Why: "URL für Favicon- und Metadaten-Abruf"})
 	} else if text := r.FormValue("text"); text != "" {
-		sum, size, err := s.fs.PutBytes([]byte(text))
+		emit(checkin.Step{ID: "receive", Label: "Text empfangen", Status: "done", Detail: fmt.Sprintf("%d Zeichen", len([]rune(text))), Why: "Eingabe als Markdown-Knoten"})
+		res, perr := s.checkin.Process(r.Context(), store.KindMarkdown, "text/markdown; charset=utf-8", []byte(text), emit)
+		if perr != nil {
+			fail(http.StatusInternalServerError, "process text failed")
+			return
+		}
+		sum, size, err := s.fs.PutBytes(res.Data)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "store content failed")
+			fail(http.StatusInternalServerError, "store content failed")
 			return
 		}
 		op.Kind = store.KindMarkdown
 		op.Content = sum
 		op.ContentSize = size
-		op.ContentMediaType = "text/markdown; charset=utf-8"
+		op.ContentMediaType = res.Media
+		op.ContentEncoding = res.Encoding
 		if op.Title == "" {
 			op.Title = defaultTitleFromText(text)
 		}
 	} else {
-		writeErr(w, http.StatusBadRequest, "file, url or text required")
+		fail(http.StatusBadRequest, "file, url or text required")
 		return
 	}
+	emit(checkin.Step{ID: "save", Label: "Im Mindspace speichern", Status: "running"})
 	if err := s.st.Do(r.Context(), op); err != nil {
-		writeStoreErr(w, err)
+		emit(checkin.Step{ID: "save", Label: "Im Mindspace speichern", Status: "error", Detail: err.Error()})
+		if progress {
+			_ = send(map[string]any{"type": "error", "error": err.Error(), "status": storeErrStatus(err)})
+		} else {
+			writeStoreErr(w, err)
+		}
 		return
 	}
-	writeJSON(w, http.StatusCreated, op.ResultNode)
+	node := op.ResultNode
+	emit(checkin.Step{ID: "save", Label: "Im Mindspace speichern", Status: "done", Detail: node.ID.String(), Why: "Zentraler Write-Queue-Commit, sofort im RAM-Bild und FTS5-Index"})
+	if progress && node.Kind == store.KindBookmark && s.enrich != nil {
+		emit(checkin.Step{ID: "enrich", Label: "Favicon & Metadaten laden", Status: "running"})
+		if updated, err := s.enrich.EnrichBookmark(r.Context(), space, node.ID); err == nil && updated != nil {
+			node = updated
+			emit(checkin.Step{ID: "enrich", Label: "Favicon & Metadaten laden", Status: "done", Detail: "Favicon, llms.txt, Sitemap und Indexseiten ausgewertet", Why: "Lesezeichen-Karte mit Favicon und Suchbegriffen"})
+		} else {
+			detail := "nicht erreichbar"
+			if err != nil {
+				detail = err.Error()
+			}
+			emit(checkin.Step{ID: "enrich", Label: "Favicon & Metadaten laden", Status: "done", Detail: detail, Why: "Abruf übersprungen, Lesezeichen trotzdem gespeichert"})
+		}
+	}
+	if progress {
+		_ = send(map[string]any{"type": "node", "node": node})
+		return
+	}
+	writeJSON(w, http.StatusCreated, node)
 }
 
 func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
@@ -944,6 +1064,7 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "node has no content")
 		return
 	}
+	info, _ := s.st.BlobInfo(r.Context(), n.Content)
 	f, err := s.fs.Open(n.Content)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -954,10 +1075,7 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	media := ""
-	if _, mt, err := s.st.BlobMeta(r.Context(), n.Content); err == nil {
-		media = mt
-	}
+	media := info.MediaType
 	if media == "" {
 		switch n.Kind {
 		case store.KindPDF:
@@ -981,6 +1099,20 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", media)
 	if n.Kind == store.KindPDF || inline {
 		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+	}
+	if info.Encoding != "" {
+		raw, err := io.ReadAll(f)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "read content failed")
+			return
+		}
+		decoded, err := store.DecodeContent(info, raw)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "decode content failed")
+			return
+		}
+		http.ServeContent(w, r, filename, n.UpdatedAt, bytes.NewReader(decoded))
+		return
 	}
 	http.ServeContent(w, r, filename, n.UpdatedAt, f)
 }
@@ -1302,11 +1434,8 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 			cn.Text = n.Bookmark.URL
 		}
 		if n.Kind == store.KindMarkdown && !n.Content.IsZero() {
-			if b, err := s.fs.ReadAll(n.Content, 1500); err == nil {
+			if b, _, err := s.st.ReadContent(r.Context(), s.fs, n.Content, 1500); err == nil {
 				cn.Text = string(b)
-				if len(cn.Text) > 1500 {
-					cn.Text = cn.Text[:1500]
-				}
 			}
 		}
 		nodes = append(nodes, cn)

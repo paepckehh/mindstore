@@ -1791,6 +1791,111 @@ function pushUndo(label, fn) {
   });
 }
 
+// ---------- checkin progress ----------
+
+const checkinState = { steps: new Map(), order: [], title: '', timer: 0 };
+
+function renderCheckin() {
+  const list = $('checkin-steps');
+  list.replaceChildren();
+  let done = 0;
+  let failed = false;
+  let running = false;
+  for (const id of checkinState.order) {
+    const st = checkinState.steps.get(id);
+    if (st.status === 'done') done++;
+    else if (st.status === 'error') failed = true;
+    else running = true;
+    const li = makeEl('li', { class: `checkin-step ${st.status || 'running'}` });
+    const icon = st.status === 'done' ? '✓' : st.status === 'error' ? '✕' : '◌';
+    li.append(makeEl('span', { class: 'st-icon', text: icon, 'aria-hidden': 'true' }));
+    const main = makeEl('span', { class: 'st-main' });
+    main.append(makeEl('div', { class: 'st-label', text: st.label || id }));
+    if (st.detail) main.append(makeEl('div', { class: 'st-detail', text: st.detail }));
+    if (st.why) main.append(makeEl('div', { class: 'st-why', text: st.why }));
+    li.append(main);
+    list.append(li);
+  }
+  const total = checkinState.order.length || 1;
+  const pct = Math.round((done / total) * 100);
+  $('checkin-bar-fill').style.width = `${failed ? 100 : pct}%`;
+  $('checkin-progress').textContent = failed ? 'Fehler' : `${done}/${checkinState.order.length || 0}`;
+  const icon = $('checkin-icon');
+  icon.className = 'checkin-icon ' + (failed ? 'error' : running ? 'running' : 'done');
+  icon.textContent = failed ? '✕' : running ? '◌' : '✓';
+  list.scrollTop = list.scrollHeight;
+}
+
+function openCheckin(title) {
+  clearTimeout(checkinState.timer);
+  checkinState.steps.clear();
+  checkinState.order = [];
+  checkinState.title = title || 'Datei wird geprüft';
+  $('checkin-title').textContent = checkinState.title;
+  $('checkin-panel').hidden = false;
+  renderCheckin();
+}
+
+function updateCheckinStep(step) {
+  const id = step.id || step.step || 'step';
+  if (!checkinState.steps.has(id)) checkinState.order.push(id);
+  checkinState.steps.set(id, { ...step, id });
+  renderCheckin();
+}
+
+function failCheckin(message) {
+  const id = 'error';
+  if (!checkinState.steps.has(id)) checkinState.order.push(id);
+  checkinState.steps.set(id, { id, label: 'Prüfung fehlgeschlagen', status: 'error', detail: message || 'Unbekannter Fehler' });
+  renderCheckin();
+}
+
+function finishCheckin() {
+  clearTimeout(checkinState.timer);
+  checkinState.timer = setTimeout(() => { $('checkin-panel').hidden = true; }, 1800);
+}
+
+async function uploadFileWithProgress(file, parentId) {
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('parent_id', parentId || '');
+  const resp = await fetch(`/api/v1/s/${state.spaceId}/upload?progress=ndjson`, {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'X-Mindstore-CSRF': '1', Accept: 'application/x-ndjson' },
+    body: fd,
+  });
+  if (resp.status === 401) throw new AuthError();
+  if (!resp.ok || !resp.body) throw new APIError('Upload fehlgeschlagen', resp.status);
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let node = null;
+  let errMsg = '';
+  let errStatus = resp.status;
+  const consume = (line) => {
+    if (!line.trim()) return;
+    let ev;
+    try { ev = JSON.parse(line); } catch { return; }
+    if (ev.type === 'step') updateCheckinStep(ev);
+    else if (ev.type === 'node' && ev.node) node = ev.node;
+    else if (ev.type === 'error') { errMsg = ev.error || 'Upload fehlgeschlagen'; errStatus = ev.status || 500; }
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      consume(buf.slice(0, idx));
+      buf = buf.slice(idx + 1);
+    }
+  }
+  if (buf.trim()) consume(buf);
+  if (errMsg) throw new APIError(errMsg, errStatus);
+  if (!node) throw new APIError('Upload ohne Ergebnis beendet', 500);
+  return node;
+}
+
 async function uploadFiles(files, parentId = '') {
   if (!isAuthed()) { openLogin('Zum Hochladen anmelden'); return; }
   let ok = 0;
@@ -1798,16 +1903,18 @@ async function uploadFiles(files, parentId = '') {
     const f = files[i];
     const nova = $('nova-status');
     if (nova) nova.textContent = `Lädt hoch ${i + 1}/${files.length}`;
-    const fd = new FormData();
-    fd.append('file', f);
-    fd.append('parent_id', parentId || '');
+    openCheckin(files.length > 1 ? `Datei ${i + 1}/${files.length}: ${f.name}` : f.name);
     try {
-      const node = await api(`/api/v1/s/${state.spaceId}/upload`, { method: 'POST', body: fd });
+      const node = await uploadFileWithProgress(f, parentId);
       applyNode(node);
       ok++;
       if (i === files.length - 1) focusNode(node.id, { openStage: true, push: true });
+      finishCheckin();
     } catch (e) {
+      failCheckin(e.message || 'Upload fehlgeschlagen');
       handleActionError(e, `Upload ${f.name} fehlgeschlagen`);
+      await new Promise((r) => setTimeout(r, 1600));
+      $('checkin-panel').hidden = true;
     }
   }
   const nova = $('nova-status');

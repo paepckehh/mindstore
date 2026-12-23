@@ -163,7 +163,7 @@ func (s *Service) buildOp(ctx context.Context, t task) *store.Op {
 	}
 	body := ""
 	if n.Kind == store.KindMarkdown && !n.Content.IsZero() && s.fs != nil {
-		if b, err := s.fs.ReadAll(n.Content, 4<<20); err == nil {
+		if b, _, err := s.st.ReadContent(ctx, s.fs, n.Content, 4<<20); err == nil {
 			body = string(b)
 		}
 	}

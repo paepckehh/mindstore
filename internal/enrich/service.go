@@ -142,6 +142,9 @@ func (s *Service) EnrichBookmark(ctx context.Context, space, nodeID uuid.UUID) (
 	if err != nil {
 		return nil, err
 	}
+	fctx2, cancelCrawl := context.WithTimeout(ctx, 20*time.Second)
+	crawl := s.fetcher.CrawlSite(fctx2, n.Bookmark.URL, fav.Page)
+	cancelCrawl()
 	sum, _, err := s.fs.PutBytes(fav.Data)
 	if err != nil {
 		return nil, err
@@ -153,7 +156,7 @@ func (s *Service) EnrichBookmark(ctx context.Context, space, nodeID uuid.UUID) (
 		Type: store.OpUpdateNode, Space: space, NodeID: nodeID, Actor: "system",
 		SetBookmark: true, Bookmark: &bm, FaviconMedia: fav.Media,
 	}
-	if site := SiteIndexText(fav.Page, n.Bookmark.URL); site != "" {
+	if site := SiteIndexText(fav.Page, n.Bookmark.URL, crawl); site != "" {
 		op.SetIndex = true
 		op.IndexText = site
 	}
@@ -163,19 +166,38 @@ func (s *Service) EnrichBookmark(ctx context.Context, space, nodeID uuid.UUID) (
 	return op.ResultNode, nil
 }
 
-func SiteIndexText(page PageData, rawURL string) string {
-	parts := make([]string, 0, 5)
-	if page.Title != "" {
-		parts = append(parts, "site title: "+page.Title)
+func SiteIndexText(page PageData, rawURL string, crawls ...SiteCrawl) string {
+	parts := make([]string, 0, 12)
+	addPage := func(prefix string, p PageData) {
+		if p.Title != "" {
+			parts = append(parts, prefix+" title: "+p.Title)
+		}
+		if p.Description != "" {
+			parts = append(parts, prefix+" description: "+p.Description)
+		}
+		if p.Keywords != "" {
+			parts = append(parts, prefix+" keywords: "+p.Keywords)
+		}
+		if len(p.Headings) > 0 {
+			parts = append(parts, prefix+" headings: "+strings.Join(p.Headings, " | "))
+		}
 	}
-	if page.Description != "" {
-		parts = append(parts, "site description: "+page.Description)
-	}
-	if page.Keywords != "" {
-		parts = append(parts, "site keywords: "+page.Keywords)
-	}
+	addPage("site", page)
 	if rawURL != "" {
 		parts = append(parts, "url: "+rawURL)
 	}
-	return strings.Join(parts, "\n")
+	for _, c := range crawls {
+		if c.LLMsTxt != "" {
+			parts = append(parts, "llms.txt:\n"+c.LLMsTxt)
+		}
+		if len(c.SitemapURLs) > 0 {
+			limit := min(len(c.SitemapURLs), 20)
+			parts = append(parts, "sitemap:\n"+strings.Join(c.SitemapURLs[:limit], "\n"))
+		}
+		for _, p := range c.Pages {
+			addPage("page", p)
+		}
+	}
+	text := strings.Join(parts, "\n")
+	return limitRunes(text, 32<<10)
 }

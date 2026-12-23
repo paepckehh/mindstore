@@ -62,6 +62,7 @@ func TestFetchFaviconPrefersSVGAndParsesMeta(t *testing.T) {
 
 func TestEnrichBookmarkStoresFaviconAndIndex(t *testing.T) {
 	t.Parallel()
+	siteBase := ""
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -71,7 +72,20 @@ func TestEnrichBookmarkStoresFaviconAndIndex(t *testing.T) {
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(png1x1)
 	})
+	mux.HandleFunc("/llms.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "# Werkstatt Index\nWichtige Begriffe fuer die Suche.")
+	})
+	mux.HandleFunc("/sitemap.xml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<urlset><url><loc>`+siteBase+`/docs</loc></url></urlset>`)
+	})
+	mux.HandleFunc("/docs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, `<html><head><title>Doku</title><meta name="keywords" content="anleitung"></head><body><h1>Erste Schritte</h1></body></html>`)
+	})
 	srv := httptest.NewServer(mux)
+	siteBase = srv.URL
 	defer srv.Close()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
@@ -98,7 +112,7 @@ func TestEnrichBookmarkStoresFaviconAndIndex(t *testing.T) {
 	if updated.Bookmark.Favicon.IsZero() || !fs.Exists(updated.Bookmark.Favicon) {
 		t.Fatal("favicon not stored")
 	}
-	if idx := updated.IndexText(); !strings.Contains(idx, "Werkstatt") || !strings.Contains(idx, "Handbuch") {
+	if idx := updated.IndexText(); !strings.Contains(idx, "Werkstatt") || !strings.Contains(idx, "Handbuch") || !strings.Contains(idx, "Wichtige Begriffe") || !strings.Contains(idx, "Erste Schritte") || !strings.Contains(idx, "anleitung") {
 		t.Fatalf("missing site metadata in index: %q", idx)
 	}
 	if _, media, err := st.BlobMeta(ctx, updated.Bookmark.Favicon); err != nil || media != "image/png" {
