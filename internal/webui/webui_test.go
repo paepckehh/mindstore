@@ -49,6 +49,9 @@ func TestEmbeddedAssetsPresentAndLocal(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		if strings.HasSuffix(path, ".woff2") {
+			return nil
+		}
 		s := string(b)
 		// xmlns namespace declarations in embedded SVG/data-URI are not network calls.
 		clean := strings.ReplaceAll(s, "http://www.w3.org/2000/svg", "")
@@ -100,6 +103,18 @@ func TestAssetBudgets(t *testing.T) {
 	})
 	if crew > 30*1024 {
 		t.Errorf("crew sprite budget exceeded: %d > 30KB", crew)
+	}
+	var fonts int
+	fs.WalkDir(FS, "static/assets/fonts", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b, _ := fs.ReadFile(FS, path)
+		fonts += len(b)
+		return nil
+	})
+	if fonts == 0 || fonts > 120*1024 {
+		t.Errorf("font subset budget invalid: %d bytes (max 120KB)", fonts)
 	}
 }
 

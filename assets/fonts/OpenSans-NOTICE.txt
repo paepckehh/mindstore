@@ -1,0 +1,5 @@
+Open Sans
+Copyright 2020 The Open Sans Project Authors (https://github.com/googlefonts/opensans)
+Licensed under the Apache License, Version 2.0.
+The WOFF2 files under internal/webui/static/assets/fonts/ are unmodified copies
+of the Open Sans all-charsets regular (400) and semibold (600) webfonts.

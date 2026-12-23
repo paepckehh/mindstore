@@ -59,6 +59,39 @@ let searchTimer = 0;
 let presenceTimer = 0;
 let presenceTrailing = false;
 let lastPresenceSent = 0;
+let themeMode = 'auto';
+
+const THEME_MODES = ['auto', 'dark', 'light'];
+function themeLabel(mode = themeMode) {
+  return mode === 'light' ? 'Hell' : mode === 'dark' ? 'Dunkel' : 'System';
+}
+function applyTheme(mode) {
+  themeMode = THEME_MODES.includes(mode) ? mode : 'auto';
+  const root = document.documentElement;
+  if (themeMode === 'auto') root.removeAttribute('data-theme');
+  else root.dataset.theme = themeMode;
+  const btn = $('btn-theme');
+  if (btn) {
+    const icon = themeMode === 'light' ? '☀' : themeMode === 'dark' ? '☾' : '◐';
+    btn.textContent = icon;
+    btn.title = `Design: ${themeLabel()} (wechseln)`;
+    btn.setAttribute('aria-label', `Design: ${themeLabel()} — umschalten`);
+  }
+  const resolvedLight = themeMode === 'light' || (themeMode === 'auto' && window.matchMedia?.('(prefers-color-scheme: light)').matches);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', resolvedLight ? '#f4f6fb' : '#04050c');
+}
+function cycleTheme() {
+  const next = THEME_MODES[(THEME_MODES.indexOf(themeMode) + 1) % THEME_MODES.length];
+  storeSet('mindstore.theme', next);
+  applyTheme(next);
+  toast(`Design: ${themeLabel(next)}`);
+}
+function initTheme() {
+  applyTheme(storeGet('mindstore.theme', 'auto'));
+  const mq = window.matchMedia?.('(prefers-color-scheme: light)');
+  if (mq?.addEventListener) mq.addEventListener('change', () => applyTheme(themeMode));
+}
 
 function storeGet(key, fallback = null) {
   try {
@@ -1858,6 +1891,7 @@ function paletteActions() {
   actions.push({ icon: '🗑', title: 'Papierkorb öffnen', sub: `${state.trashCount} Einträge`, run: () => openTrash() });
   actions.push({ icon: '✦', title: state.showCrew ? 'Crew ausblenden' : 'Crew einblenden', sub: 'NOVA, ORBIT, ATLAS', run: () => toggleCrew() });
   actions.push({ icon: '◐', title: 'Render-Qualität wechseln', sub: tierLabel(), run: () => cycleTier() });
+  actions.push({ icon: '◐', title: `Design wechseln (${themeLabel()})`, sub: 'System, Dunkel, Hell', run: () => cycleTheme() });
   if (state.agentEnabled) actions.push({ icon: '?', title: 'Mindspace fragen', sub: 'ATLAS', run: () => openAsk() });
   if (state.follow) actions.push({ icon: '⏹', title: 'Folgen beenden', sub: state.follow, run: () => detachFollow() });
   if (isAuthed()) {
@@ -2613,6 +2647,7 @@ function bindEvents() {
   $('btn-trash').addEventListener('click', openTrash);
   $('btn-crew').addEventListener('click', toggleCrew);
   $('btn-tier').addEventListener('click', cycleTier);
+  $('btn-theme').addEventListener('click', cycleTheme);
   $('login-close').addEventListener('click', () => { $('login-popover').hidden = true; });
   $('login-btn').addEventListener('click', (e) => {
     if ($('login-btn').getAttribute('aria-disabled') === 'true') e.preventDefault();
@@ -2841,6 +2876,7 @@ function renderPresenceForCamera() {
 }
 
 async function boot() {
+  initTheme();
   state.showCrew = storeGet('mindstore.crew', '1') !== '0';
   state.qualityPref = storeGet('mindstore.tier', 'auto');
   if (!['auto', 'lite', 'balanced', 'cinematic'].includes(state.qualityPref)) state.qualityPref = 'auto';
