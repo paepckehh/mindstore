@@ -1377,13 +1377,63 @@ function renderBookmarkStage(body, node) {
   const wrap = makeEl('div', { class: 'bookmark-card' });
   const bm = node.bookmark || { url: '' };
   const urlText = makeEl('div', { class: 'bookmark-url', text: bm.url || 'Keine URL' });
-  wrap.append(urlText);
+  const favHash = bm.favicon_hash && !/^0+$/.test(bm.favicon_hash) ? bm.favicon_hash : '';
+  const head = makeEl('div', { class: 'bookmark-head' });
+  if (favHash) {
+    const img = makeEl('img', {
+      class: 'bookmark-favicon', alt: '', loading: 'lazy',
+      src: `/api/v1/s/${state.spaceId}/nodes/${node.id}/favicon?v=${favHash.slice(0, 12)}`,
+    });
+    head.append(img);
+  }
+  const meta = makeEl('div', { class: 'bookmark-meta' });
+  meta.append(makeEl('strong', { text: node.title || 'Lesezeichen' }), urlText);
+  head.append(meta);
+  wrap.append(head);
   if (bm.url) {
     const open = makeEl('a', { class: 'btn primary', href: bm.url, target: '_blank', rel: 'noopener noreferrer', text: 'Lesezeichen öffnen' });
     open.style.alignSelf = 'flex-start';
     wrap.append(open);
   }
   if (isAuthed()) {
+    const favRow = makeEl('div', { class: 'md-tools' });
+    const fileInput = makeEl('input', { type: 'file', accept: 'image/png,image/jpeg,image/gif,image/webp,image/svg+xml,image/x-icon', hidden: true });
+    const uploadBtn = makeEl('button', { class: 'btn ghost', type: 'button', text: favHash ? 'Favicon ersetzen' : 'Favicon hochladen' });
+    uploadBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append('favicon', file);
+      try {
+        markPending(node.id);
+        const updated = await api(`/api/v1/s/${state.spaceId}/nodes/${node.id}/favicon`, { method: 'POST', body: fd });
+        applyNode(updated);
+        toast('Favicon gespeichert', { type: 'success', timeout: 2000 });
+        renderStage();
+      } catch (e) {
+        clearNodePending(node.id);
+        handleActionError(e, 'Favicon-Upload fehlgeschlagen');
+      } finally {
+        fileInput.value = '';
+      }
+    });
+    const fetchBtn = makeEl('button', { class: 'btn ghost', type: 'button', text: 'Favicon vom Server holen' });
+    fetchBtn.addEventListener('click', async () => {
+      try {
+        markPending(node.id);
+        fetchBtn.disabled = true;
+        const updated = await api(`/api/v1/s/${state.spaceId}/nodes/${node.id}/favicon/fetch`, { method: 'POST' });
+        applyNode(updated);
+        toast('Favicon aktualisiert', { type: 'success', timeout: 2000 });
+        renderStage();
+      } catch (e) {
+        clearNodePending(node.id);
+        handleActionError(e, 'Favicon-Abruf fehlgeschlagen');
+      }
+    });
+    favRow.append(uploadBtn, fetchBtn, fileInput);
+    wrap.append(favRow);
     const label = makeEl('label', { class: 'kind-label', text: 'URL bearbeiten' });
     const input = makeEl('input', { class: 'input', type: 'url', value: bm.url || '', placeholder: 'URL eingeben …', 'aria-label': 'Lesezeichen-URL' });
     const save = makeEl('button', { class: 'btn primary', type: 'button', text: 'Lesezeichen speichern' });

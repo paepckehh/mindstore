@@ -331,9 +331,15 @@ export class Scene {
     const icon = document.createElement('span');
     icon.className = 'kind-icon';
     icon.textContent = (KIND_META[node.kind] || KIND_META[0]).icon;
+    const fav = document.createElement('img');
+    fav.className = 'card-favicon';
+    fav.alt = '';
+    fav.loading = 'lazy';
+    fav.decoding = 'async';
+    fav.hidden = true;
     const title = document.createElement('div');
     title.className = 'card-title';
-    head.append(icon, title);
+    head.append(icon, fav, title);
     const sub = document.createElement('div');
     sub.className = 'card-sub';
     const foot = document.createElement('div');
@@ -355,12 +361,26 @@ export class Scene {
   }
 
   updateCard(el, node) {
-    const sig = `${node.updated_at}|${node.title}|${node.subtitle}|${node.kind}|${node.pos}|${node.child_count}|${node.bookmark?.url || ''}`;
+    const sig = `${node.updated_at}|${node.title}|${node.subtitle}|${node.kind}|${node.pos}|${node.child_count}|${node.bookmark?.url || ''}|${node.bookmark?.favicon_hash || ''}`;
     if (el._sig === sig) return;
     el._sig = sig;
     el.dataset.kind = String(node.kind);
     const meta = KIND_META[node.kind] || KIND_META[0];
     el.querySelector('.kind-icon').textContent = meta.icon;
+    const favHash = node.bookmark?.favicon_hash && !/^0+$/.test(node.bookmark.favicon_hash) ? node.bookmark.favicon_hash : '';
+    const favEl = el.querySelector('.card-favicon');
+    if (favEl) {
+      if (favHash) {
+        const favSrc = `/api/v1/s/${this.state.spaceId}/nodes/${node.id}/favicon?v=${favHash.slice(0, 12)}`;
+        if (favEl.dataset.src !== favSrc) { favEl.dataset.src = favSrc; favEl.src = favSrc; }
+        favEl.hidden = false;
+      } else {
+        favEl.hidden = true;
+        favEl.removeAttribute('src');
+        delete favEl.dataset.src;
+      }
+    }
+    el.classList.toggle('has-favicon', !!favHash);
     el.querySelector('.card-title').textContent = node.title || 'Unbenannt';
     const sub = el.querySelector('.card-sub');
     sub.textContent = node.subtitle || (node.bookmark?.url ? node.bookmark.url : '');

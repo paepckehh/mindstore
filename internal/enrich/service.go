@@ -1,0 +1,181 @@
+package enrich
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"paepcke.de/mindstore/internal/filestore"
+	"paepcke.de/mindstore/internal/store"
+)
+
+type Service struct {
+	st      *store.Store
+	fs      *filestore.Store
+	fetcher *Fetcher
+	logger  *slog.Logger
+	tasks   chan task
+	done    chan struct{}
+
+	seenMu sync.Mutex
+	seen   map[uuid.UUID]string
+}
+
+type task struct {
+	space  uuid.UUID
+	nodeID uuid.UUID
+}
+
+func New(st *store.Store, fs *filestore.Store, logger *slog.Logger, allowPrivate bool) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Service{
+		st: st, fs: fs, fetcher: NewFetcher(allowPrivate), logger: logger,
+		tasks: make(chan task, 1024), done: make(chan struct{}), seen: map[uuid.UUID]string{},
+	}
+}
+
+func (s *Service) Start(ctx context.Context) {
+	s.st.AddChangeListener(s.onChanges)
+	s.seed(ctx)
+	go s.run(ctx)
+}
+
+func (s *Service) Done() <-chan struct{} { return s.done }
+
+func (s *Service) seed(ctx context.Context) {
+	spaces, err := s.st.ListSpaces(ctx)
+	if err != nil {
+		return
+	}
+	for _, sp := range spaces {
+		img := s.st.Image(sp.ID)
+		if img == nil {
+			continue
+		}
+		for _, n := range img.Ordered() {
+			if n.Kind == store.KindBookmark && n.Bookmark != nil && n.Bookmark.URL != "" && n.Bookmark.Favicon.IsZero() && n.IndexText() == "" {
+				s.track(n)
+				s.enqueue(task{space: sp.ID, nodeID: n.ID})
+			}
+		}
+	}
+}
+
+func (s *Service) track(n *store.Node) bool {
+	url := ""
+	if n != nil && n.Bookmark != nil {
+		url = strings.TrimSpace(n.Bookmark.URL)
+	}
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	if url == "" || s.seen[n.ID] == url {
+		return false
+	}
+	s.seen[n.ID] = url
+	return true
+}
+
+func (s *Service) onChanges(space uuid.UUID, changes []store.Change) {
+	for _, ch := range changes {
+		if ch.Type != "node.upsert" || ch.Node == nil {
+			continue
+		}
+		n := ch.Node
+		if n.Kind != store.KindBookmark || n.Bookmark == nil || strings.TrimSpace(n.Bookmark.URL) == "" {
+			continue
+		}
+		if !s.track(n) {
+			continue
+		}
+		s.enqueue(task{space: space, nodeID: n.ID})
+	}
+}
+
+func (s *Service) enqueue(t task) {
+	select {
+	case s.tasks <- t:
+	default:
+		s.logger.Warn("enrich: task queue full, dropping bookmark task")
+	}
+}
+
+func (s *Service) run(ctx context.Context) {
+	defer close(s.done)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case t := <-s.tasks:
+			fctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			if _, err := s.EnrichBookmark(fctx, t.space, t.nodeID); err != nil && ctx.Err() == nil {
+				s.logger.Debug("enrich: bookmark failed", "node", t.nodeID, "error", err)
+			}
+			cancel()
+		}
+	}
+}
+
+// EnrichBookmark fetches favicon and page metadata for one bookmark node.
+func (s *Service) EnrichBookmark(ctx context.Context, space, nodeID uuid.UUID) (*store.Node, error) {
+	img := s.st.Image(space)
+	if img == nil {
+		return nil, store.ErrNotFound
+	}
+	n, ok := img.Node(nodeID)
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	if n.Bookmark == nil || strings.TrimSpace(n.Bookmark.URL) == "" {
+		return nil, errors.New("node is not a bookmark")
+	}
+	s.track(n)
+	fctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	fav, err := s.fetcher.FetchFavicon(fctx, n.Bookmark.URL)
+	if err != nil {
+		return nil, err
+	}
+	sum, _, err := s.fs.PutBytes(fav.Data)
+	if err != nil {
+		return nil, err
+	}
+	bm := *n.Bookmark
+	bm.Favicon = sum
+	bm.CheckedAt = time.Now().UTC()
+	op := &store.Op{
+		Type: store.OpUpdateNode, Space: space, NodeID: nodeID, Actor: "system",
+		SetBookmark: true, Bookmark: &bm, FaviconMedia: fav.Media,
+	}
+	if site := SiteIndexText(fav.Page, n.Bookmark.URL); site != "" {
+		op.SetIndex = true
+		op.IndexText = site
+	}
+	if err := s.st.Do(ctx, op); err != nil {
+		return nil, err
+	}
+	return op.ResultNode, nil
+}
+
+func SiteIndexText(page PageData, rawURL string) string {
+	parts := make([]string, 0, 5)
+	if page.Title != "" {
+		parts = append(parts, "site title: "+page.Title)
+	}
+	if page.Description != "" {
+		parts = append(parts, "site description: "+page.Description)
+	}
+	if page.Keywords != "" {
+		parts = append(parts, "site keywords: "+page.Keywords)
+	}
+	if rawURL != "" {
+		parts = append(parts, "url: "+rawURL)
+	}
+	return strings.Join(parts, "\n")
+}

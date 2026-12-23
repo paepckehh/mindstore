@@ -51,6 +51,7 @@ type Op struct {
 	SetBookmark      bool
 	SetIndex         bool
 	IndexText        string
+	FaviconMedia     string
 	Body             string
 	Bookmark         *Bookmark
 	Actor            string

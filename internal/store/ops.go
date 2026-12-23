@@ -213,6 +213,14 @@ func upsertBookmarkTx(tx *sql.Tx, nodeID uuid.UUID, b *Bookmark) error {
 	return err
 }
 
+func faviconMedia(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "image/x-icon"
+	}
+	return v
+}
+
 func addBlobRef(tx *sql.Tx, sum Sum, size int64, media string, now int64) error {
 	if sum.IsZero() {
 		return nil
@@ -417,7 +425,7 @@ func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 			bm.CheckedAt = now
 		}
 		if !bm.Favicon.IsZero() {
-			if err := addBlobRef(tx, bm.Favicon, 0, "image/x-icon", nowN); err != nil {
+			if err := addBlobRef(tx, bm.Favicon, 0, faviconMedia(op.FaviconMedia), nowN); err != nil {
 				return nil, err
 			}
 		}
@@ -492,7 +500,7 @@ func opUpdateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 			newFavicon = op.Bookmark.Favicon
 		}
 		if oldFavicon != newFavicon && !newFavicon.IsZero() {
-			if err := addBlobRef(tx, newFavicon, 0, "image/x-icon", nowN); err != nil {
+			if err := addBlobRef(tx, newFavicon, 0, faviconMedia(op.FaviconMedia), nowN); err != nil {
 				return nil, err
 			}
 		}

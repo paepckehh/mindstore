@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"paepcke.de/mindstore/internal/agent"
+	"paepcke.de/mindstore/internal/enrich"
 	"paepcke.de/mindstore/internal/filestore"
 	"paepcke.de/mindstore/internal/realtime"
 	"paepcke.de/mindstore/internal/search"
@@ -1040,6 +1041,169 @@ func extensionForMedia(media string) string {
 		return exts[0]
 	}
 	return ""
+}
+
+func (s *Server) handleNodeFaviconGet(w http.ResponseWriter, r *http.Request) {
+	_, img, ok := s.spaceImage(w, r)
+	if !ok {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("node"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	n, ok := img.Nodes[id]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if n.Bookmark == nil || n.Bookmark.Favicon.IsZero() {
+		writeErr(w, http.StatusNotFound, "favicon not available")
+		return
+	}
+	f, err := s.fs.Open(n.Bookmark.Favicon)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "favicon missing")
+		return
+	}
+	defer f.Close()
+	media := ""
+	if _, mt, err := s.st.BlobMeta(r.Context(), n.Bookmark.Favicon); err == nil {
+		media = mt
+	}
+	if media == "" {
+		media = "image/x-icon"
+	}
+	w.Header().Set("Content-Type", media)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("Content-Disposition", "inline")
+	if strings.Contains(media, "svg") {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	}
+	http.ServeContent(w, r, "favicon", n.UpdatedAt, f)
+}
+
+func (s *Server) handleNodeFaviconUpload(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireWrite(w, r)
+	if !ok {
+		return
+	}
+	space, img, ok := s.spaceImage(w, r)
+	if !ok {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("node"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	existing, ok := img.Nodes[id]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if existing.Bookmark == nil || existing.Bookmark.URL == "" {
+		writeErr(w, http.StatusBadRequest, "node is not a bookmark")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var data []byte
+	var hint string
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		if err := r.ParseMultipartForm(512 << 10); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid multipart body")
+			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		f, hdr, err := r.FormFile("favicon")
+		if err != nil {
+			f, hdr, err = r.FormFile("file")
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "missing favicon file")
+			return
+		}
+		defer f.Close()
+		data, err = io.ReadAll(io.LimitReader(f, 600<<10))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "read favicon failed")
+			return
+		}
+		hint = hdr.Header.Get("Content-Type")
+		if hint == "" || hint == "application/octet-stream" {
+			hint = mime.TypeByExtension(filepath.Ext(hdr.Filename))
+		}
+	} else {
+		data, err = io.ReadAll(io.LimitReader(r.Body, 600<<10))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "read favicon failed")
+			return
+		}
+		hint = r.Header.Get("Content-Type")
+	}
+	media, err := enrich.ValidateFavicon(data, hint)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sum, _, err := s.fs.PutBytes(data)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "store favicon failed")
+		return
+	}
+	bm := *existing.Bookmark
+	bm.Favicon = sum
+	bm.CheckedAt = time.Now().UTC()
+	op := &store.Op{
+		Type: store.OpUpdateNode, Space: space, NodeID: id, Actor: sess.Email,
+		SetBookmark: true, Bookmark: &bm, FaviconMedia: media,
+	}
+	if err := s.st.Do(r.Context(), op); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, op.ResultNode)
+}
+
+func (s *Server) handleNodeFaviconFetch(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireWrite(w, r); !ok {
+		return
+	}
+	space, img, ok := s.spaceImage(w, r)
+	if !ok {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("node"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	n, ok := img.Nodes[id]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if n.Bookmark == nil || n.Bookmark.URL == "" {
+		writeErr(w, http.StatusBadRequest, "node is not a bookmark")
+		return
+	}
+	if s.enrich == nil {
+		writeErr(w, http.StatusServiceUnavailable, "enrichment unavailable")
+		return
+	}
+	updated, err := s.enrich.EnrichBookmark(r.Context(), space, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "favicon fetch failed: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {

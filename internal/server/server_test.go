@@ -24,6 +24,7 @@ import (
 	"paepcke.de/mindstore/internal/agent"
 	"paepcke.de/mindstore/internal/auth"
 	"paepcke.de/mindstore/internal/config"
+	"paepcke.de/mindstore/internal/enrich"
 	"paepcke.de/mindstore/internal/filestore"
 	"paepcke.de/mindstore/internal/realtime"
 	"paepcke.de/mindstore/internal/search"
@@ -85,7 +86,7 @@ func newTestEnv(t *testing.T, withAgent bool) *testEnv {
 		_ = ag
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv, err := New(cfg, st, fs, a, hubs, nil, idx, logger)
+	srv, err := New(cfg, st, fs, a, hubs, nil, idx, nil, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +694,7 @@ func TestAskStreamingAndAgentErrors(t *testing.T) {
 	r.Body.Close()
 	// configure agent
 	ag, _ := agent.New(agent.Config{URL: upstream.URL, Token: "tok", Model: "m"})
-	srv2, err := New(e.cfg, e.st, e.fs, e.auth, e.hubs, ag, e.srv.search, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv2, err := New(e.cfg, e.st, e.fs, e.auth, e.hubs, ag, e.srv.search, e.srv.enrich, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -789,4 +790,74 @@ func TestNotFoundAndBadInputs(t *testing.T) {
 	// CORS-ish preflight? Origin same host accepted; test path escaping for content filename
 	_ = url.QueryEscape("x")
 	_ = time.Second
+}
+
+func TestBookmarkFaviconUploadFetchAndServe(t *testing.T) {
+	t.Parallel()
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<html><head><title>Local</title><link rel="icon" href="/icon.svg" type="image/svg+xml"></head></html>`)
+		case "/icon.svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			_, _ = io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="3"/></svg>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	e := newTestEnv(t, false)
+	e.srv.enrich = enrich.New(e.st, e.fs, slog.New(slog.NewTextHandler(io.Discard, nil)), true)
+	e.startHTTP(t)
+	c := e.cookie(t, "alice@example.com", false)
+	base := e.httpS.URL + "/api/v1/s/" + store.DefaultSpaceID.String()
+
+	bm := nodeMap(t, doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Bookmark", "url": site.URL + "/"}, true, ""))
+	id := bm["id"].(string)
+
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89}
+	ct := "image/png"
+	up := uploadForm(t, base+"/nodes/"+id+"/favicon", c, nil, png, "fav.png", &ct)
+	if up.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(up.Body)
+		t.Fatalf("favicon upload status %d %s", up.StatusCode, b)
+	}
+	updated := nodeMap(t, up)
+	hash := updated["bookmark"].(map[string]any)["favicon_hash"].(string)
+	if strings.Trim(hash, "0") == "" {
+		t.Fatalf("favicon hash not set: %v", updated["bookmark"])
+	}
+	gr := doReq(t, "GET", base+"/nodes/"+id+"/favicon", nil, nil, false, "")
+	body, _ := io.ReadAll(gr.Body)
+	gr.Body.Close()
+	if gr.StatusCode != 200 || gr.Header.Get("Content-Type") != "image/png" || !bytes.Equal(body, png) {
+		t.Fatalf("favicon get status=%d ct=%q len=%d", gr.StatusCode, gr.Header.Get("Content-Type"), len(body))
+	}
+	active := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>x</script></svg>`)
+	actx := "image/svg+xml"
+	bad := uploadForm(t, base+"/nodes/"+id+"/favicon", c, nil, active, "bad.svg", &actx)
+	if bad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("active svg accepted: %d", bad.StatusCode)
+	}
+	bad.Body.Close()
+
+	bm2 := nodeMap(t, doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Fetch", "url": site.URL + "/"}, true, ""))
+	id2 := bm2["id"].(string)
+	fr := doReq(t, "POST", base+"/nodes/"+id2+"/favicon/fetch", c, nil, true, "")
+	if fr.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(fr.Body)
+		t.Fatalf("favicon fetch status %d %s", fr.StatusCode, b)
+	}
+	fetched := nodeMap(t, fr)
+	fh := fetched["bookmark"].(map[string]any)["favicon_hash"].(string)
+	if strings.Trim(fh, "0") == "" {
+		t.Fatalf("fetched favicon missing: %v", fetched["bookmark"])
+	}
+	gr2 := doReq(t, "GET", base+"/nodes/"+id2+"/favicon", nil, nil, false, "")
+	gr2.Body.Close()
+	if gr2.StatusCode != 200 || !strings.Contains(gr2.Header.Get("Content-Type"), "svg") {
+		t.Fatalf("fetched favicon headers: %d %v", gr2.StatusCode, gr2.Header)
+	}
 }

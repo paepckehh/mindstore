@@ -15,6 +15,7 @@ import (
 	"paepcke.de/mindstore/internal/agent"
 	"paepcke.de/mindstore/internal/auth"
 	"paepcke.de/mindstore/internal/config"
+	"paepcke.de/mindstore/internal/enrich"
 	"paepcke.de/mindstore/internal/filestore"
 	"paepcke.de/mindstore/internal/realtime"
 	"paepcke.de/mindstore/internal/search"
@@ -74,7 +75,9 @@ func main() {
 		logger.Error("search index setup failed", "error", err)
 		os.Exit(1)
 	}
-	srv, err := server.New(cfg, st, fst, a, hubs, ag, idx, logger)
+	enr := enrich.New(st, fst, logger, false)
+	enr.Start(rootCtx)
+	srv, err := server.New(cfg, st, fst, a, hubs, ag, idx, enr, logger)
 	if err != nil {
 		logger.Error("server setup failed", "error", err)
 		os.Exit(1)
