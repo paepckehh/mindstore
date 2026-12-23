@@ -246,10 +246,11 @@ func (w *Writer) flush(batch []*request) {
 		affected := affectedSpaces(intents, changes)
 		if rerr := w.reloadAll(affected); rerr != nil {
 			slog.Error("store: reload image after commit failed", "error", rerr)
-			err = rerr
+			for _, r := range batch {
+				r.fut.resolve(rerr)
+			}
+			return
 		}
-	}
-	if err == nil {
 		publishChanges(w.st, intents, changes)
 		for _, r := range batch {
 			r.fut.resolve(nil)

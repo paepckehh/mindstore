@@ -481,3 +481,22 @@ func TestMaintenanceBackupRotateScrub(t *testing.T) {
 	}
 	_ = backupDir
 }
+
+func TestPostCommitReloadFailureDoesNotReplay(t *testing.T) {
+	t.Parallel()
+	st, ctx := testStore(t)
+	if err := st.readerDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	op := &Op{Type: OpCreateNode, Space: DefaultSpaceID, Actor: "alice@example.com", Title: "once"}
+	if err := st.Do(ctx, op); err == nil {
+		t.Fatal("expected reload failure")
+	}
+	var count int
+	if err := st.writerDB.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("committed op replayed after reload failure: count=%d", count)
+	}
+}

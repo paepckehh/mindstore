@@ -408,6 +408,11 @@ func (a *Auth) Callback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ID-Token konnte nicht verifiziert werden.", http.StatusBadGateway)
 		return
 	}
+	if st.Nonce == "" || subtle.ConstantTimeCompare([]byte(idTok.Nonce), []byte(st.Nonce)) != 1 {
+		cancel()
+		http.Error(w, "Sicherheitsprüfung fehlgeschlagen. Bitte neu anmelden.", http.StatusBadRequest)
+		return
+	}
 	var cl claims
 	if err := idTok.Claims(&cl); err != nil {
 		cancel()

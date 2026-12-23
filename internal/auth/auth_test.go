@@ -105,6 +105,7 @@ func TestMockOIDCFlow(t *testing.T) {
 	}
 	var issuer string
 	var capturedNonce string
+	var tokenNonceOverride string
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -127,10 +128,14 @@ func TestMockOIDCFlow(t *testing.T) {
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT","kid":"test"}`))
+		nonce := capturedNonce
+		if tokenNonceOverride != "" {
+			nonce = tokenNonceOverride
+		}
 		payload, _ := json.Marshal(map[string]any{
 			"iss": issuer, "sub": "user-1", "aud": "mindstore",
 			"exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
-			"nonce": capturedNonce, "email": "alice@example.com", "name": "Alice",
+			"nonce": nonce, "email": "alice@example.com", "name": "Alice",
 			"groups": []string{"admin-mindstore"},
 		})
 		body := base64.RawURLEncoding.EncodeToString(payload)
@@ -225,6 +230,28 @@ func TestMockOIDCFlow(t *testing.T) {
 	if _, ok := a.Session(meReq); ok {
 		t.Fatal("session valid after logout")
 	}
+	// nonce mismatch must be rejected
+	tokenNonceOverride = "wrong-nonce"
+	rec4 := httptest.NewRecorder()
+	a.LoginStart(rec4, httptest.NewRequest("GET", "/api/auth/login", nil))
+	loc4, _ := url.Parse(rec4.Header().Get("Location"))
+	var cookie4 *http.Cookie
+	for _, c := range rec4.Result().Cookies() {
+		if c.Name == oauthCookieName {
+			cookie4 = c
+		}
+	}
+	if cookie4 == nil {
+		t.Fatal("missing oauth cookie for nonce test")
+	}
+	rec5 := httptest.NewRecorder()
+	cbReq5 := httptest.NewRequest("GET", "/api/auth/callback?code=abc&state="+url.QueryEscape(loc4.Query().Get("state")), nil)
+	cbReq5.AddCookie(cookie4)
+	a.Callback(rec5, cbReq5)
+	if rec5.Code == http.StatusSeeOther {
+		t.Fatal("callback with mismatched nonce accepted")
+	}
+	tokenNonceOverride = ""
 	// state mismatch rejected
 	if !strings.Contains(rec3.Body.String(), "") {
 		t.Fatal("unexpected")
