@@ -134,10 +134,23 @@
 
     <div id="system-popover" class="popover glass-lite" role="dialog" aria-label="Systemstatus" hidden></div>
 
+    <div id="find-bar" class="find-bar glass-lite" role="search" aria-label="Volltextsuche" hidden>
+      <div class="find-row">
+        <span class="find-icon" aria-hidden="true">⌕</span>
+        <input id="find-input" class="find-input" type="search" placeholder="Im Volltextindex suchen – tippen für Präfix-Treffer …" aria-label="Im Volltextindex suchen" autocomplete="off" spellcheck="false">
+        <span id="find-count" class="find-count" aria-live="polite"></span>
+        <button id="find-prev" class="icon-btn" type="button" aria-label="Vorheriger Treffer" title="Vorheriger Treffer (Umschalt+F3)">↑</button>
+        <button id="find-next" class="icon-btn" type="button" aria-label="Nächster Treffer" title="Nächster Treffer (F3)">↓</button>
+        <button id="find-close" class="icon-btn" type="button" aria-label="Suche schließen" title="Suche schließen (Esc)">✕</button>
+      </div>
+      <div id="find-excerpt" class="find-excerpt" aria-live="polite"></div>
+      <div id="find-results" class="find-results" role="listbox" aria-label="Trefferliste" hidden></div>
+    </div>
+
     <div id="palette" class="overlay" role="dialog" aria-modal="true" aria-label="Befehlspalette" hidden>
       <div class="palette-box glass-lite">
         <div class="palette-search">
-          <input id="palette-input" class="palette-input" type="search" placeholder="Knoten suchen oder Befehl eingeben …" aria-label="Suche" autocomplete="off">
+          <input id="palette-input" class="palette-input" type="search" placeholder="Volltext durchsuchen oder Befehl eingeben …" aria-label="Volltextsuche und Befehle" autocomplete="off" spellcheck="false">
           <kbd>Esc</kbd>
         </div>
         <div class="palette-filters">
@@ -154,7 +167,7 @@
           <input id="palette-to" type="date" aria-label="Bis Datum">
         </div>
         <div id="palette-results" class="palette-results" role="listbox" aria-label="Suchergebnisse"></div>
-        <div class="palette-foot"><span>↑↓ navigieren</span><span>Enter öffnen</span><span>Strg+K schließen</span></div>
+        <div class="palette-foot"><span>↑↓ Treffer ansehen</span><span>Enter öffnen · F3 weiter</span><span>Strg+K / Esc schließen</span></div>
       </div>
     </div>
 

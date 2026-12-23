@@ -40,6 +40,9 @@ const state = {
   paletteIndex: 0,
   paletteItems: [],
   paletteResults: [],
+  paletteTerms: [],
+  paletteTookMs: 0,
+  find: { query: '', terms: [], results: [], index: 0 },
   atlasOpen: false,
   atlasHits: new Set(),
   draft: null,
@@ -56,6 +59,10 @@ let scene = null;
 let presenceEls = new Map();
 let lastFocusBeforeModal = null;
 let searchTimer = 0;
+let paletteAbort = null;
+let findTimer = 0;
+let findSeq = 0;
+let findAbort = null;
 let presenceTimer = 0;
 let presenceTrailing = false;
 let lastPresenceSent = 0;
@@ -139,6 +146,7 @@ class APIError extends Error {
 
 async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET', credentials: 'same-origin', headers: { ...(opts.headers || {}) } };
+  if (opts.signal) init.signal = opts.signal;
   if (init.method !== 'GET' && init.method !== 'HEAD') init.headers['X-Mindstore-CSRF'] = '1';
   if (opts.json !== undefined) {
     init.headers['Content-Type'] = 'application/json';
@@ -149,7 +157,8 @@ async function api(path, opts = {}) {
   let resp;
   try {
     resp = await fetch(path, init);
-  } catch {
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw e;
     throw new APIError('Netzwerk nicht erreichbar', 0);
   }
   if (resp.status === 401) {
@@ -1863,7 +1872,33 @@ async function emptyTrash() {
   } catch (e) { handleActionError(e, 'Leeren fehlgeschlagen'); }
 }
 
-// ---------- palette / search ----------
+// ---------- palette / fulltext search ----------
+
+const MATCH_LABELS = { title: 'Titel', subtitle: 'Untertitel', content: 'Inhalt', index: 'Index', bookmark: 'URL', all: 'Alle' };
+function matchLabel(m) { return MATCH_LABELS[m] || m || ''; }
+function escapeRegex(v) { return String(v).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function appendHighlighted(el, text, terms) {
+  const src = text == null ? '' : String(text);
+  const clean = [...new Set((terms || []).map((t) => String(t).trim()).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!clean.length || !src) { el.append(document.createTextNode(src)); return; }
+  const re = new RegExp('(' + clean.map(escapeRegex).join('|') + ')', 'gi');
+  let last = 0;
+  for (const m of src.matchAll(re)) {
+    if (!m[0]) continue;
+    if (m.index > last) el.append(document.createTextNode(src.slice(last, m.index)));
+    el.append(makeEl('mark', { class: 'hit-mark', text: m[0] }));
+    last = m.index + m[0].length;
+  }
+  if (last < src.length) el.append(document.createTextNode(src.slice(last)));
+}
+
+function previewNodeSelection(id) {
+  const node = state.nodes.get(id);
+  if (!node) return;
+  addAncestorsToOpen(id);
+  state.selectedId = id;
+  scene?.update();
+}
 
 function openPalette() {
   const p = $('palette');
@@ -1875,10 +1910,14 @@ function openPalette() {
   $('palette-creator').value = '';
   $('palette-from').value = '';
   $('palette-to').value = '';
+  state.paletteTerms = [];
+  state.paletteTookMs = 0;
   doPaletteSearch();
 }
 
 function closePalette() {
+  if (paletteAbort) { paletteAbort.abort(); paletteAbort = null; }
+  clearTimeout(searchTimer);
   $('palette').hidden = true;
   state.paletteOpen = false;
   restoreModalFocus();
@@ -1887,6 +1926,7 @@ function closePalette() {
 function paletteActions() {
   const actions = [];
   actions.push({ icon: '＋', title: 'Neuen Knoten erstellen', sub: 'N', run: () => startDraft(0, 0) });
+  actions.push({ icon: '⌕', title: 'Volltextsuche öffnen', sub: '/ oder F3', run: () => openFind($('palette-input').value.trim()) });
   actions.push({ icon: '◎', title: 'Atlas öffnen', sub: 'Alle Knoten', run: () => openAtlas() });
   actions.push({ icon: '🗑', title: 'Papierkorb öffnen', sub: `${state.trashCount} Einträge`, run: () => openTrash() });
   actions.push({ icon: '✦', title: state.showCrew ? 'Crew ausblenden' : 'Crew einblenden', sub: 'NOVA, ORBIT, ATLAS', run: () => toggleCrew() });
@@ -1912,7 +1952,11 @@ function doPaletteSearch() {
   const from = $('palette-from').value;
   const to = $('palette-to').value;
   clearTimeout(searchTimer);
+  if (paletteAbort) { paletteAbort.abort(); paletteAbort = null; }
+  const filtered = !!(q || kind || creator || from || to);
   searchTimer = setTimeout(async () => {
+    const ac = new AbortController();
+    paletteAbort = ac;
     const params = new URLSearchParams();
     if (q) params.set('q', q);
     if (kind) params.set('kind', kind);
@@ -1920,14 +1964,18 @@ function doPaletteSearch() {
     if (from) params.set('from', from);
     if (to) params.set('to', to);
     try {
-      const data = await api(`/api/v1/s/${state.spaceId}/search?${params.toString()}`);
+      const data = await api(`/api/v1/s/${state.spaceId}/search?${params.toString()}`, { signal: ac.signal });
+      if (ac.signal.aborted) return;
       state.paletteResults = data.results || [];
+      state.paletteTerms = data.terms || [];
+      state.paletteTookMs = data.took_ms || 0;
       for (const r of state.paletteResults) { if (r.node && !state.nodes.has(r.node.id)) state.nodes.set(r.node.id, r.node); }
       renderPaletteResults(q);
     } catch (e) {
+      if (e?.name === 'AbortError') return;
       if (!(e instanceof AuthError)) toast(e.message || 'Suche fehlgeschlagen', { type: 'error' });
     }
-  }, q || kind || creator || from || to ? 160 : 0);
+  }, filtered ? 110 : 0);
 }
 
 function renderPaletteResults(q) {
@@ -1936,27 +1984,35 @@ function renderPaletteResults(q) {
   state.paletteItems = [];
   state.paletteIndex = 0;
   let itemIndex = 0;
-  const addItem = (btn, run) => {
+  const addItem = (btn, run, nodeId = null) => {
     const idx = itemIndex++;
     btn.dataset.index = String(idx);
     btn.addEventListener('click', () => { run(); });
     btn.addEventListener('mouseenter', () => { state.paletteIndex = idx; highlightPalette(); });
     wrap.append(btn);
-    state.paletteItems.push({ el: btn, run });
+    state.paletteItems.push({ el: btn, run, nodeId });
   };
+  if (q) {
+    const meta = makeEl('div', { class: 'palette-meta-line' });
+    meta.append(makeEl('strong', { text: `${state.paletteResults.length} Treffer` }));
+    meta.append(makeEl('span', { text: `Volltextindex · ${state.paletteTookMs} ms · Präfix aktiv` }));
+    wrap.append(meta);
+  }
   if (!q && state.paletteResults.length === 0) {
     const recentIds = (storeGet('mindstore.recent', '') || '').split(',').filter(Boolean);
     const recents = recentIds.map((id) => state.nodes.get(id)).filter(Boolean).slice(0, 6);
     if (recents.length) {
       wrap.append(makeEl('div', { class: 'palette-section', text: 'Zuletzt geöffnet' }));
-      for (const n of recents) addNodeItem(n, '', addItem);
+      for (const n of recents) addNodeItem(n, null, addItem, { terms: [] });
     }
   }
   if (state.paletteResults.length) {
-    wrap.append(makeEl('div', { class: 'palette-section', text: 'Knoten' }));
-    for (const r of state.paletteResults) addNodeItem(r.node, r.excerpt || '', addItem);
+    wrap.append(makeEl('div', { class: 'palette-section', text: q ? 'Volltext-Treffer' : 'Knoten' }));
+    state.paletteResults.forEach((r, i) => addNodeItem(r.node, r, addItem, {
+      terms: state.paletteTerms, findIndex: i, session: !!q,
+    }));
   } else if (q) {
-    wrap.append(makeEl('div', { class: 'palette-section', text: 'Keine Knoten gefunden' }));
+    wrap.append(makeEl('p', { class: 'stage-empty', text: 'Keine Treffer im Volltextindex. Andere Schreibweise oder weniger Begriffe versuchen.' }));
   }
   const actions = paletteActions().filter((a) => !q || (a.title + ' ' + a.sub).toLowerCase().includes(q.toLowerCase()));
   if (actions.length) {
@@ -1965,7 +2021,9 @@ function renderPaletteResults(q) {
       const btn = makeEl('button', { class: 'palette-item', type: 'button', role: 'option' });
       btn.append(makeEl('span', { class: 'kind-icon', text: a.icon }));
       const main = makeEl('span', { class: 'item-main' });
-      main.append(makeEl('div', { class: 'item-title', text: a.title }));
+      const title = makeEl('div', { class: 'item-title' });
+      appendHighlighted(title, a.title, q ? state.paletteTerms : []);
+      main.append(title);
       if (a.sub) main.append(makeEl('div', { class: 'item-sub', text: a.sub }));
       btn.append(main);
       addItem(btn, () => { closePalette(); a.run(); });
@@ -1977,26 +2035,42 @@ function renderPaletteResults(q) {
   highlightPalette();
 }
 
-function addNodeItem(n, excerpt, addItem) {
+function addNodeItem(n, result, addItem, opts = {}) {
   const meta = KIND_META[n.kind] || KIND_META[0];
+  const terms = opts.terms || [];
   const btn = makeEl('button', { class: 'palette-item', type: 'button', role: 'option' });
   btn.append(makeEl('span', { class: 'kind-icon', text: meta.icon }));
   const main = makeEl('span', { class: 'item-main' });
-  main.append(makeEl('div', { class: 'item-title', text: n.title || 'Unbenannt' }));
-  const sub = `${meta.label} · ${n.created_by || ''} · ${formatShortTime(n.updated_at)}${excerpt ? ' — ' + excerpt : ''}`;
-  main.append(makeEl('div', { class: 'item-sub', text: sub }));
+  const title = makeEl('div', { class: 'item-title' });
+  appendHighlighted(title, n.title || 'Unbenannt', terms);
+  if (result?.match) title.append(makeEl('span', { class: 'match-chip', text: matchLabel(result.match) }));
+  main.append(title);
+  const sub = makeEl('div', { class: 'item-sub', text: `${meta.label} · ${n.created_by || '—'} · ${formatShortTime(n.updated_at)}` });
+  main.append(sub);
+  if (result?.excerpt) {
+    const ex = makeEl('div', { class: 'item-excerpt' });
+    appendHighlighted(ex, result.excerpt, terms);
+    main.append(ex);
+  }
   btn.append(main);
   addItem(btn, () => {
+    const q = $('palette-input').value.trim();
     closePalette();
     rememberRecent(n.id);
+    if (opts.session && state.paletteResults.length) {
+      setFindSession(q, state.paletteTerms, state.paletteResults, opts.findIndex || 0, true);
+    }
     focusNode(n.id, { openStage: true, push: true });
-  });
+  }, n.id);
 }
 
 function highlightPalette() {
   state.paletteItems.forEach((it, i) => {
     it.el.classList.toggle('active', i === state.paletteIndex);
-    if (i === state.paletteIndex) it.el.scrollIntoView({ block: 'nearest' });
+    if (i === state.paletteIndex) {
+      it.el.scrollIntoView({ block: 'nearest' });
+      if (it.nodeId) previewNodeSelection(it.nodeId);
+    }
   });
 }
 
@@ -2012,6 +2086,150 @@ function paletteKey(e) {
     e.preventDefault();
     state.paletteItems[state.paletteIndex]?.run();
   }
+}
+
+// ---------- interactive find bar ----------
+
+function emptyFind() { return { query: '', terms: [], results: [], index: 0 }; }
+
+function setFindSession(query, terms, results, index = 0, show = true) {
+  const list = (results || []).map((r) => {
+    if (r && r.node) return { node: r.node, excerpt: r.excerpt || '', match: r.match || '', fields: r.fields || [] };
+    if (r && r.id) return { node: r, excerpt: '', match: '', fields: [] };
+    return null;
+  }).filter(Boolean);
+  const safeIndex = list.length ? Math.max(0, Math.min(index, list.length - 1)) : 0;
+  state.find = { query: query || '', terms: terms || [], results: list, index: safeIndex };
+  if (show) {
+    $('find-bar').hidden = false;
+    const input = $('find-input');
+    if (input.value !== state.find.query) input.value = state.find.query;
+  }
+  renderFindBar();
+}
+
+function openFind(initial = '') {
+  $('find-bar').hidden = false;
+  const input = $('find-input');
+  if (initial) input.value = initial;
+  else if (input.value !== state.find.query) input.value = state.find.query || '';
+  input.focus();
+  if (input.value) input.select();
+  if (input.value.trim()) runFindQuery(input.value.trim());
+  else { state.find = emptyFind(); renderFindBar(); }
+}
+
+function closeFind() {
+  clearTimeout(findTimer);
+  if (findAbort) { findAbort.abort(); findAbort = null; }
+  $('find-bar').hidden = true;
+  state.find = emptyFind();
+}
+
+function runFindQuery(q, immediate = false) {
+  clearTimeout(findTimer);
+  if (findAbort) { findAbort.abort(); findAbort = null; }
+  if (!q) { state.find = emptyFind(); renderFindBar(); return; }
+  const exec = async () => {
+    const seq = ++findSeq;
+    const ac = new AbortController();
+    findAbort = ac;
+    try {
+      const params = new URLSearchParams();
+      params.set('q', q);
+      const data = await api(`/api/v1/s/${state.spaceId}/search?${params.toString()}`, { signal: ac.signal });
+      if (seq !== findSeq || ac.signal.aborted) return;
+      const results = (data.results || []).map((r) => {
+        if (r.node && !state.nodes.has(r.node.id)) state.nodes.set(r.node.id, r.node);
+        return { node: r.node, excerpt: r.excerpt || '', match: r.match || '', fields: r.fields || [] };
+      }).filter((r) => r.node);
+      state.find = { query: q, terms: data.terms || [], results, index: 0 };
+      if (results[0]) previewNodeSelection(results[0].node.id);
+      renderFindBar();
+    } catch (e) {
+      if (e?.name === 'AbortError') return;
+      if (!(e instanceof AuthError)) toast(e.message || 'Suche fehlgeschlagen', { type: 'error' });
+    }
+  };
+  if (immediate) exec(); else findTimer = setTimeout(exec, 110);
+}
+
+function renderFindBar() {
+  const bar = $('find-bar');
+  if (bar.hidden) return;
+  const { query, terms, results, index } = state.find;
+  const count = $('find-count');
+  count.textContent = results.length ? `${index + 1} / ${results.length}` : (query ? '0 Treffer' : '');
+  $('find-prev').disabled = !results.length;
+  $('find-next').disabled = !results.length;
+  const ex = $('find-excerpt');
+  ex.replaceChildren();
+  const list = $('find-results');
+  list.replaceChildren();
+  if (!results.length) {
+    list.hidden = true;
+    if (query) ex.append(document.createTextNode('Keine Treffer im Volltextindex.'));
+    return;
+  }
+  const cur = results[index];
+  if (cur) {
+    if (cur.match) ex.append(makeEl('span', { class: 'match-chip', text: matchLabel(cur.match) }));
+    ex.append(document.createTextNode(cur.excerpt || cur.node.subtitle || cur.node.title || ''));
+    if (cur.excerpt) {
+      ex.replaceChildren();
+      if (cur.match) ex.append(makeEl('span', { class: 'match-chip', text: matchLabel(cur.match) }));
+      appendHighlighted(ex, cur.excerpt, terms);
+    }
+  }
+  list.hidden = false;
+  const shown = results.slice(0, 80);
+  shown.forEach((r, i) => {
+    const meta = KIND_META[r.node.kind] || KIND_META[0];
+    const btn = makeEl('button', { class: 'find-item' + (i === index ? ' active' : ''), type: 'button', role: 'option', 'aria-selected': i === index ? 'true' : 'false' });
+    btn.append(makeEl('span', { class: 'kind-icon', text: meta.icon }));
+    const main = makeEl('span', { class: 'item-main' });
+    const title = makeEl('div', { class: 'item-title' });
+    appendHighlighted(title, r.node.title || 'Unbenannt', terms);
+    main.append(title);
+    const subText = `${meta.label} · ${formatShortTime(r.node.updated_at)}${r.match ? ' · ' + matchLabel(r.match) : ''}`;
+    main.append(makeEl('div', { class: 'item-sub', text: subText }));
+    if (r.excerpt) {
+      const exEl = makeEl('div', { class: 'item-excerpt' });
+      appendHighlighted(exEl, r.excerpt, terms);
+      main.append(exEl);
+    }
+    btn.append(main);
+    btn.addEventListener('click', () => jumpFindResult(i, true));
+    list.append(btn);
+  });
+  if (results.length > shown.length) {
+    list.append(makeEl('div', { class: 'palette-section', text: `… ${results.length - shown.length} weitere Treffer — Suche weiter eingrenzen` }));
+  }
+  const active = list.querySelector('.find-item.active');
+  if (active) active.scrollIntoView({ block: 'nearest' });
+}
+
+function jumpFindResult(i, openStage = true) {
+  const results = state.find.results;
+  if (!results.length) return;
+  const n = results.length;
+  const idx = ((i % n) + n) % n;
+  state.find.index = idx;
+  const r = results[idx];
+  if (!state.nodes.has(r.node.id)) state.nodes.set(r.node.id, r.node);
+  rememberRecent(r.node.id);
+  focusNode(r.node.id, { openStage, push: true });
+  renderFindBar();
+  announce(`Treffer ${idx + 1} von ${n}: ${r.node.title}`);
+}
+
+function stepFind(delta) {
+  if (!state.find.results.length) {
+    const input = $('find-input');
+    openFind(input?.value || state.find.query || '');
+    return;
+  }
+  jumpFindResult(state.find.index + delta, true);
 }
 
 function rememberRecent(id) {
@@ -2502,6 +2720,34 @@ function onKeyDown(e) {
     paletteKey(e);
     return;
   }
+  if (e.key === 'F3') {
+    e.preventDefault();
+    stepFind(e.shiftKey ? -1 : 1);
+    return;
+  }
+  const inFind = !!(e.target?.closest && e.target.closest('#find-bar'));
+  if (inFind && !$('find-bar').hidden) {
+    if (e.key === 'Escape') { e.preventDefault(); closeFind(); return; }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const q = $('find-input').value.trim();
+      if (state.find.results.length && state.find.query === q) jumpFindResult(state.find.index, true);
+      else if (q) runFindQuery(q, true);
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (state.find.results.length) stepFind(1);
+      else if ($('find-input').value.trim()) runFindQuery($('find-input').value.trim(), true);
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (state.find.results.length) stepFind(-1);
+      return;
+    }
+  }
+  if (e.key === 'Escape' && !$('find-bar').hidden) { e.preventDefault(); closeFind(); return; }
   const overlay = topOpenOverlay();
   if (overlay) {
     if (e.key === 'Escape') { e.preventDefault(); closeOverlayEl(overlay); return; }
@@ -2523,6 +2769,11 @@ function onKeyDown(e) {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     e.preventDefault();
     startDraft(0, 0);
+    return;
+  }
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    openFind();
     return;
   }
   if (e.key === '+' || e.key === '=') { e.preventDefault(); scene.zoomBy(1.25); schedulePresenceSend(); return; }
@@ -2680,6 +2931,11 @@ function bindEvents() {
   $('tab-content').addEventListener('click', () => { state.stageTab = 'content'; renderStage(); });
   $('tab-inspector').addEventListener('click', () => { state.stageTab = 'inspector'; renderStage(); });
 
+  $('find-input').addEventListener('input', (e) => runFindQuery(e.target.value.trim()));
+  $('find-prev').addEventListener('click', () => stepFind(-1));
+  $('find-next').addEventListener('click', () => stepFind(1));
+  $('find-close').addEventListener('click', closeFind);
+
   $('palette-input').addEventListener('input', doPaletteSearch);
   $('palette-kind').addEventListener('change', doPaletteSearch);
   $('palette-creator').addEventListener('input', doPaletteSearch);
@@ -2813,6 +3069,7 @@ function applyURLState(url) {
 
 async function switchSpace(spaceId, urlState = null) {
   if (!spaceId) return;
+  closeFind();
   closeStage();
   state.editingMarkdown = false;
   state.focusId = null;
