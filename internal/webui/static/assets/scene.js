@@ -337,6 +337,10 @@ export class Scene {
     fav.loading = 'lazy';
     fav.decoding = 'async';
     fav.hidden = true;
+    fav.addEventListener('error', () => {
+      fav.hidden = true;
+      el.classList.remove('has-favicon');
+    });
     const title = document.createElement('div');
     title.className = 'card-title';
     head.append(icon, fav, title);

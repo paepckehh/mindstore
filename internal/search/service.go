@@ -63,7 +63,13 @@ func (s *Service) onChanges(space uuid.UUID, changes []store.Change) {
 				s.enqueue(task{space: space, nodeID: ch.Node.ID})
 			}
 		case "node.delete":
-			s.enqueue(task{space: space, nodeID: ch.NodeID, delete: true})
+			ids := ch.DeletedIDs
+			if len(ids) == 0 {
+				ids = []uuid.UUID{ch.NodeID}
+			}
+			for _, id := range ids {
+				s.enqueue(task{space: space, nodeID: id, delete: true})
+			}
 		}
 	}
 }

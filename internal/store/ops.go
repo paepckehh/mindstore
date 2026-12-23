@@ -829,7 +829,11 @@ func opDeleteNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		ID: trashID, Space: op.Space, Parent: node.Parent, Pos: node.Pos, DeletedAt: now, DeletedBy: op.Actor,
 		SubtreeCount: len(nodes), RootTitle: node.Title, RootKind: node.Kind,
 	}
-	return []Change{{Type: "node.delete", Node: node, NodeID: node.ID, ParentID: node.Parent, TrashID: trashID, SubtreeCount: len(nodes)}}, nil
+	deletedIDs := make([]uuid.UUID, 0, len(nodes))
+	for _, tn := range nodes {
+		deletedIDs = append(deletedIDs, tn.ID)
+	}
+	return []Change{{Type: "node.delete", Node: node, NodeID: node.ID, ParentID: node.Parent, TrashID: trashID, SubtreeCount: len(nodes), DeletedIDs: deletedIDs}}, nil
 }
 
 func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {

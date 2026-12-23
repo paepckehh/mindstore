@@ -569,6 +569,9 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		bm := &store.Bookmark{URL: *req.URL, CheckedAt: time.Now().UTC()}
 		if existing.Bookmark != nil && strings.TrimSpace(existing.Bookmark.URL) == strings.TrimSpace(*req.URL) {
 			bm.Favicon = existing.Bookmark.Favicon
+		} else {
+			op.SetIndex = true
+			op.IndexText = ""
 		}
 		op.Bookmark = bm
 	}

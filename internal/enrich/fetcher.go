@@ -82,18 +82,19 @@ func NewFetcher(allowPrivate bool) *Fetcher {
 			if err != nil {
 				return nil, err
 			}
-			var chosen net.IP
-			for _, ipa := range ips {
-				if allowedIP(ipa.IP, f.AllowPrivate) {
-					chosen = ipa.IP
-					break
-				}
-			}
-			if chosen == nil {
-				return nil, errors.New("blocked or unresolvable address")
-			}
 			d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-			return d.DialContext(ctx, "tcp", net.JoinHostPort(chosen.String(), port))
+			var lastErr error = errors.New("blocked or unresolvable address")
+			for _, ipa := range ips {
+				if !allowedIP(ipa.IP, f.AllowPrivate) {
+					continue
+				}
+				conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ipa.IP.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
 		},
 	}
 	f.Client = &http.Client{

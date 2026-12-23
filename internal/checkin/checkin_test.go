@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"math/rand"
 	"strings"
@@ -164,5 +165,55 @@ func TestRecompressPreservesTransparency(t *testing.T) {
 	_, _, _, a := decoded.At(10, 10).RGBA()
 	if a != 0x8080 && a>>8 != 128 {
 		t.Fatalf("alpha channel lost: a=%v", a)
+	}
+}
+
+func withEXIFOrientation(jpg []byte, orient uint16) []byte {
+	if len(jpg) < 2 {
+		return jpg
+	}
+	var tiff bytes.Buffer
+	tiff.WriteString("Exif\x00\x00")
+	tiff.WriteString("MM\x00*")
+	tiff.Write([]byte{0, 0, 0, 8})
+	tiff.Write([]byte{0, 1})
+	tiff.Write([]byte{0x01, 0x12, 0, 3, 0, 0, 0, 1, byte(orient >> 8), byte(orient), 0, 0})
+	tiff.Write([]byte{0, 0, 0, 0})
+	payload := tiff.Bytes()
+	var out bytes.Buffer
+	out.Write(jpg[:2])
+	out.Write([]byte{0xff, 0xe1, byte((len(payload) + 2) >> 8), byte(len(payload) + 2)})
+	out.Write(payload)
+	out.Write(jpg[2:])
+	return out.Bytes()
+}
+
+func TestRecompressAppliesJPEGOrientation(t *testing.T) {
+	t.Parallel()
+	img := image.NewRGBA(image.Rect(0, 0, 120, 80))
+	rng := rand.New(rand.NewSource(9))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 120; x++ {
+			img.SetRGBA(x, y, color.RGBA{uint8(rng.Intn(256)), uint8(rng.Intn(256)), uint8(rng.Intn(256)), 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatal(err)
+	}
+	data := withEXIFOrientation(buf.Bytes(), 6)
+	if o := jpegOrientation(data); o != 6 {
+		t.Fatalf("orientation parse = %d", o)
+	}
+	res, err := New(nil).Process(context.Background(), store.KindPlain, "image/jpeg", data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(res.Data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Width != 80 || cfg.Height != 120 {
+		t.Fatalf("orientation 6 not applied on recompress: %dx%d (%s)", cfg.Width, cfg.Height, res.Media)
 	}
 }

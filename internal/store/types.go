@@ -79,6 +79,7 @@ type Change struct {
 	ParentID     uuid.UUID
 	TrashID      uuid.UUID
 	SubtreeCount int
+	DeletedIDs   []uuid.UUID
 }
 
 var (

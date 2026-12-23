@@ -4,6 +4,7 @@ package checkin
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -197,6 +198,9 @@ func recompressImage(data []byte, media, format string) ([]byte, string, string,
 	if err != nil {
 		return data, media, "", err
 	}
+	if orient := jpegOrientation(data); orient > 1 {
+		img = applyOrientation(img, orient)
+	}
 	var candidates []struct {
 		data  []byte
 		media string
@@ -374,4 +378,120 @@ func sanitizeAndOptimizePDF(ctx context.Context, data []byte) ([]byte, error) {
 		return nil, errors.New("ungültiges PDF-Ergebnis")
 	}
 	return out.Bytes(), nil
+}
+
+func jpegOrientation(data []byte) int {
+	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
+		return 1
+	}
+	i := 2
+	for i+4 <= len(data) {
+		if data[i] != 0xff {
+			i++
+			continue
+		}
+		for i < len(data) && data[i] == 0xff {
+			i++
+		}
+		if i >= len(data) {
+			break
+		}
+		marker := data[i]
+		i++
+		if marker == 0xd9 || marker == 0xda {
+			break
+		}
+		if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+			continue
+		}
+		if i+2 > len(data) {
+			break
+		}
+		segLen := int(binary.BigEndian.Uint16(data[i : i+2]))
+		if segLen < 2 || i+segLen > len(data) {
+			break
+		}
+		if marker == 0xe1 {
+			payload := data[i+2 : i+segLen]
+			if bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
+				if o := tiffOrientation(payload[6:]); o >= 1 && o <= 8 {
+					return o
+				}
+			}
+		}
+		i += segLen
+	}
+	return 1
+}
+
+func tiffOrientation(t []byte) int {
+	if len(t) < 8 {
+		return 1
+	}
+	var bo binary.ByteOrder
+	switch string(t[:2]) {
+	case "II":
+		bo = binary.LittleEndian
+	case "MM":
+		bo = binary.BigEndian
+	default:
+		return 1
+	}
+	if bo.Uint16(t[2:4]) != 42 {
+		return 1
+	}
+	ifd := int(bo.Uint32(t[4:8]))
+	if ifd < 0 || ifd+2 > len(t) {
+		return 1
+	}
+	n := int(bo.Uint16(t[ifd : ifd+2]))
+	pos := ifd + 2
+	for j := 0; j < n && pos+12 <= len(t); j++ {
+		entry := t[pos : pos+12]
+		pos += 12
+		if bo.Uint16(entry[0:2]) == 0x0112 {
+			typ := bo.Uint16(entry[2:4])
+			cnt := bo.Uint32(entry[4:8])
+			if typ == 3 && cnt >= 1 {
+				return int(bo.Uint16(entry[8:10]))
+			}
+		}
+	}
+	return 1
+}
+
+func applyOrientation(img image.Image, orient int) image.Image {
+	if orient <= 1 || orient > 8 {
+		return img
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dw, dh := w, h
+	if orient >= 5 {
+		dw, dh = h, w
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
+	for sy := 0; sy < h; sy++ {
+		for sx := 0; sx < w; sx++ {
+			var dx, dy int
+			switch orient {
+			case 2:
+				dx, dy = w-1-sx, sy
+			case 3:
+				dx, dy = w-1-sx, h-1-sy
+			case 4:
+				dx, dy = sx, h-1-sy
+			case 5:
+				dx, dy = sy, sx
+			case 6:
+				dx, dy = h-1-sy, sx
+			case 7:
+				dx, dy = h-1-sy, w-1-sx
+			case 8:
+				dx, dy = sy, w-1-sx
+			}
+			dst.SetNRGBA(dx, dy, color.NRGBAModel.Convert(img.At(b.Min.X+sx, b.Min.Y+sy)).(color.NRGBA))
+		}
+	}
+	return dst
 }

@@ -90,3 +90,43 @@ func TestBuildFTSQueryEscapes(t *testing.T) {
 		t.Fatalf("got %q want %q", got, want)
 	}
 }
+
+func TestDeleteSubtreeRemovesAllFTSRows(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	fs, err := filestore.New(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	parent := &store.Op{Type: store.OpCreateNode, Space: store.DefaultSpaceID, Actor: "alice@example.com", Title: "ElternEltern"}
+	if err := st.Do(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	child := &store.Op{Type: store.OpCreateNode, Space: store.DefaultSpaceID, Parent: parent.ResultNode.ID, Actor: "alice@example.com", Title: "KindKind"}
+	if err := st.Do(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(st, fs, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.FTSRowCount(ctx); err != nil || n != 2 {
+		t.Fatalf("fts rows=%d err=%v", n, err)
+	}
+	if err := st.Do(ctx, &store.Op{Type: store.OpDeleteNode, Space: store.DefaultSpaceID, NodeID: parent.ResultNode.ID, Actor: "alice@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.WaitIdle(ctx, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.FTSRowCount(ctx); err != nil || n != 0 {
+		t.Fatalf("stale fts rows after subtree delete: %d err=%v", n, err)
+	}
+}

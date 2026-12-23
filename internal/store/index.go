@@ -261,3 +261,10 @@ func BuildFTSQuery(q string) string {
 
 var _ = bytes.MinRead
 var _ = context.Background
+
+// FTSRowCount returns the number of rows currently held in the FTS5 index.
+func (s *Store) FTSRowCount(ctx context.Context) (int, error) {
+	var n int
+	err := s.readerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_fts`).Scan(&n)
+	return n, err
+}
