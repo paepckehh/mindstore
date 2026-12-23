@@ -152,6 +152,7 @@ CREATE TABLE blobs (                -- one row per stored object, see 1.5
   hash       BLOB PRIMARY KEY CHECK (length(hash) = 64),
   size       INTEGER NOT NULL CHECK (size >= 0),
   media_type TEXT NOT NULL,
+  encoding   TEXT NOT NULL DEFAULT '', -- v3: '' or zstd (transparent content compression)
   refcount   INTEGER NOT NULL CHECK (refcount > 0),
   created_at INTEGER NOT NULL
 ) STRICT;
@@ -174,6 +175,7 @@ CREATE TABLE nodes (
   title        TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 256),
   subtitle     TEXT NOT NULL DEFAULT '' CHECK (length(subtitle) <= 1024),
   content_hash BLOB REFERENCES blobs(hash),
+  index_text   BLOB,                  -- v2: zstd-compressed supplemental keywords/OCR/site metadata
   created_at   INTEGER NOT NULL,
   created_by   TEXT NOT NULL,
   updated_at   INTEGER NOT NULL,
@@ -292,8 +294,11 @@ modified or deleted automatically.
 |---|---|
 | `modernc.org/sqlite` v1.64.0 | SQLite, no CGO |
 | `github.com/zeebo/blake3` v0.3.0 | content digests |
-| `github.com/klauspost/compress` v1.21.0 | zstd snapshots and trash payloads |
+| `github.com/klauspost/compress` v1.21.0 | zstd snapshots, trash, index_text and content compression |
 | `github.com/google/uuid` | UUIDv4 |
+| `github.com/pdfcpu/pdfcpu` v0.16.4 | pure-Go PDF validation, sanitization and optimization |
+| `golang.org/x/net` v0.65.0 | HTML tokenizer for bookmark metadata/favicon discovery |
+| `golang.org/x/image` v0.47.0 | image recompression formats, WebP/BMP decode, basicfont OCR templates |
 
 ### 1.9 Trash, restore and undo [set]
 
@@ -312,6 +317,53 @@ Delete is recoverable by default:
 - **Undo**: the UI offers an undo toast for the user's recent rename, move, create and
   delete actions (an inverse write; delete undo restores from trash). The server does
   not keep a separate operation-history table beyond trash and the SSE ring.
+
+### 1.10 Full-text search index (FTS5) [set]
+
+- `nodes.index_text` is a zstd-compressed BLOB on every node kind (encoding level
+  adapts to size: BestCompression normally, UltraCompression above 256 KiB); it stores
+  supplemental searchable text: OCR results, bookmark metadata/keywords and manual
+  index terms. The API accepts `index_text` on create/patch; it is never serialized into
+  snapshots.
+- `internal/search` maintains the `node_fts` FTS5 virtual table (`unicode61`,
+  `remove_diacritics 2`) over title, subtitle, Markdown body and decompressed
+  `index_text`. At startup it rebuilds the index from RAM images/file store and then
+  follows committed store change listeners; updates/deletes are batched through the
+  central write queue (`OpIndexNode`/`OpDeleteIndex`/`OpResetIndex`, which skip image
+  reload and event publication). `WaitIdle` makes searches deterministic after writes.
+- Search queries are converted to safe prefix-AND FTS expressions (`"term"*`), filtered
+  in SQL by kind/creator/date, ranked by bm25 and returned with per-field snippets and
+  transparent zstd decoding of Markdown content. The legacy RAM scan remains as fallback.
+
+### 1.11 Content check-in, OCR, compression and bookmark enrichment [set]
+
+- **Check-in pipeline** (`internal/checkin`) runs on file uploads/content replacement and
+  emits structured progress steps (`id`, `status`, `detail`, `why`) for the WebUI dialog:
+  - PDF: pdfcpu validates, removes active content (`OpenAction`, `AA`, `AcroForm`,
+    JavaScript/EmbeddedFiles name trees, annotations, metadata/info, outlines, etc.)
+    and re-serializes with object/xref streams and optimization; text layer + embedded
+    Flate/DCT images are extracted for OCR; failures keep the original bytes.
+  - Bitmap images: decode, strip metadata, re-encode to the smallest sane JPEG Q82 /
+    PNG BestCompression (GIF animations preserved), then OCR.
+  - Markdown/text: zstd Best/Ultra compression at rest (`blobs.encoding = zstd`,
+    transparently decoded by content/search/ask paths).
+  - Office documents: OOXML/ODF XML text extraction (legacy binary run fallback).
+  - Upload endpoint supports `?progress=ndjson` / `Accept: application/x-ndjson` streaming
+    `{type:"step"}`, final `{type:"node",node}` or `{type:"error"}`.
+- **OCR backend** (`internal/ocr`) is universal: images, PDFs (text layer + embedded
+  raster OCR), and office documents. Engine preference: configured OpenAI-compatible
+  LLM OCR (`OPENAI_OCR_URL`, `OPENAI_OCR_TOKEN` / `OPENAI_OCR_API_KEY`,
+  `OPENAI_OCR_MODEL`, plus `OPENAI_OCR_BASE_URL` alias) → `tesseract` CLI discovered at
+  startup (`MINDSTORE_OCR_LANG` optional) → pure-Go native template OCR fallback
+  (Otsu threshold, line/glyph segmentation, embedded basicfont templates).
+- **Bookmark enrichment** (`internal/enrich`): SSRF-safe fetcher (direct IP dial after
+  DNS allowlist, private/link-local/CGNAT/multicast blocking, redirect revalidation,
+  size caps, timeouts, no proxy), HTML metadata/heading/link extraction, SVG-preferred
+  favicon fetch with active-SVG rejection and `/favicon.ico` fallback, `llms.txt`,
+  `sitemap.xml` (including sitemap index depth 1) and depth-1 same-origin entry/index
+  pages. Results produce the favicon blob/media and aggregated zstd `index_text`.
+  Favicon endpoints: public `GET /nodes/{node}/favicon`, authenticated `POST` upload and
+  `POST .../favicon/fetch`.
 
 ## 2. WebUI — Mission Control // Crew-Assisted Observatory [set]
 
@@ -348,8 +400,9 @@ adds live presence, grounded AI and a recoverable trash.
   and colour (semantic zoom).
 - `will-change` is set on gesture start and removed at rest; it never lives in a
   stylesheet.
-- **Baseline-first platform use**: self-contained assets, embedded subset variable
-  sans font (German glyphs, tabular numerals), no external fonts or telemetry. Optional
+- **Baseline-first platform use**: self-contained assets, embedded Open Sans WOFF2
+  regular/semibold (88 KB total, German glyphs, tabular numerals), no external fonts or
+  telemetry. Optional
   APIs are feature-detected enhancements only: View Transitions API (card → stage
   morph), Popover API (palette/menus), `content-visibility`; all have plain-DOM
   fallbacks and none is required in Firefox ESR/LibreWolf.
@@ -413,6 +466,10 @@ card only; no layout-thrashing animated text.
 - **Colour**: low-saturation accent per node kind (plain, bookmark, markdown, PDF,
 office document), one distinct signal accent for selection/action; kind is always
 icon + label + shape as well as colour (never colour alone), contrast ≥4.5:1.
+- **Native theming**: CSS tokens switch between deep-space dark (default) and a light
+  skin via `prefers-color-scheme`; a HUD control/palette action cycles system/dark/light
+  and persists the choice. Surfaces, fields, lifts and backdrop recolor from tokens;
+  `prefers-reduced-motion` stills the check-in spinner.
 - **Crew art**: NOVA, ORBIT and ATLAS use compact brand-approved sprites matching the
 error-atlas palette; no neon/cyberpunk clichés.
 
@@ -722,7 +779,8 @@ Implemented under `/api/v1` (`internal/server`):
   by default, JSON with `Accept: application/json`), `GET /api/v1/s/{space}/events?since={seq}`
   (SSE with `Last-Event-ID` and 15 s heartbeat), `GET /api/v1/s/{space}/search?q=&kind=&creator=&from=&to=`,
   `GET /api/v1/s/{space}/nodes/{node}`, `GET /api/v1/s/{space}/nodes/{node}/content`
-  (safe download/inline headers, PDF CSP sandbox), `GET /api/v1/s/{space}/trash`.
+  (safe download/inline headers, PDF CSP sandbox), `GET .../nodes/{node}/favicon`
+  (public cached favicon), `GET /api/v1/s/{space}/trash`.
 - **Authenticated writes** (session cookie + `X-Mindstore-CSRF: 1` + same-origin check):
   `POST /api/v1/s/{space}/nodes`, `PATCH /api/v1/s/{space}/nodes/{node}`,
   `PUT /api/v1/s/{space}/nodes/{node}/content`, `POST /api/v1/s/{space}/nodes/{node}/move`,

@@ -91,7 +91,9 @@ The design and its reasons are in `ARCHITECTURE.md` §2–§3; these rules hold 
 - AI never mutates silently: answers carry citations, suggestions are ghost cards until
   accepted, and accepted/agent writes go through the central write queue with visible
   attribution and pending state.
-- UI text is German.
+- UI text is German. Fonts are embedded (Open Sans WOFF2), theming follows
+  system/dark/light tokens, and search runs live against FTS5 with safe DOM highlighting
+  (never innerHTML for excerpts).
 
 ## Storage invariants
 
@@ -114,3 +116,9 @@ The design and its reasons are in `ARCHITECTURE.md` §2–§3; these rules hold 
   through `tmp/` plus rename, never modified in place, never deleted automatically;
   the scrub reports, it does not repair.
 - Backups are database-only zstd snapshots; the file store is never part of a backup.
+- Supplemental search text lives zstd-compressed in `nodes.index_text`; Markdown text
+  content may be zstd-compressed via `blobs.encoding` and is decoded transparently on
+  reads. FTS5 is maintained only by `internal/search` through the write queue.
+- Check-in processing (PDF sanitize/optimize, image recompression, OCR, bookmark crawler)
+  is pure Go except optional tesseract; outbound bookmark fetches must stay SSRF-safe
+  (resolved-IP allowlist, no proxy, redirect validation, size/time caps).

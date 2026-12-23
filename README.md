@@ -119,6 +119,10 @@ MINDSTORE_LOGIN_LINE1='Willkommen im Mindstore.' \
 | `OPENAPI_AGENT_URL` | – | OpenAI-compatible base URL for ATLAS (ask bar) |
 | `OPENAPI_AGENT_TOKEN` | – | Bearer token for the agent endpoint |
 | `OPENAPI_AGENT_MODEL` | `latest` | Model name sent to the agent |
+| `OPENAI_OCR_URL` | – | OpenAI-compatible base URL for LLM OCR (alias `OPENAI_OCR_BASE_URL`); preferred when set |
+| `OPENAI_OCR_TOKEN` | – | Bearer token for LLM OCR (alias `OPENAI_OCR_API_KEY`) |
+| `OPENAI_OCR_MODEL` | `latest` | Model name sent to LLM OCR |
+| `MINDSTORE_OCR_LANG` | – | Optional tesseract language parameter (`-l`) |
 | `DEBUG` | `false` | `true` / `1` enables request debug logs |
 
 </details>
@@ -136,6 +140,9 @@ MINDSTORE_LOGIN_LINE1='Willkommen im Mindstore.' \
 <tr><td>📝 <b>Content stage</b></td><td>Markdown editor with live preview and an allowlist sanitizer (raw HTML escaped, dangerous URLs dropped), debounced saves + local draft recovery, sandboxed PDF viewer, office/file downloads, bookmark URL editing, inspector with metadata and deep-link copy.</td></tr>
 <tr><td>🗑️ <b>Recoverable trash &amp; undo</b></td><td>Delete moves the whole subtree snapshot (zstd JSON) to <code>trash</code>; blob refcounts stay reserved. Restore validates capacity/depth (with „In Wurzel“ fallback), purge releases refs after 30 days or manually. Undo toasts cover create, rename, move, delete and content.</td></tr>
 <tr><td>🗄️ <b>SQLite WAL + RAM image + group commit</b></td><td>All writes go through one bounded queue and group-commit transaction; reads never touch SQLite — they resolve pointers in a per-space RAM image swapped only after <code>COMMIT</code>. Limits are enforced by schema <code>CHECK</code> constraints, not drift-prone counters.</td></tr>
+<tr><td>🔎 <b>FTS5 Volltextindex</b></td><td>A maintained SQLite FTS5 service indexes title, subtitle, Markdown body and a zstd-compressed <code>index_text</code> field across all node kinds; prefix-aware searches, bm25 ranking, safe highlighting, live palette results and a dedicated find bar (F3) step through all matches and fly the camera.</td></tr>
+<tr><td>🖼️ <b>Check-in, OCR &amp; Crawler</b></td><td>PDFs are sanitized (JavaScript, actions, forms, attachments, metadata removed) and optimized with pure-Go pdfcpu; bitmaps recompress to sane JPEG/PNG; Markdown uses zstd at rest. OCR prefers LLM (<code>OPENAI_OCR_*</code>), then tesseract, then a native Go template fallback; PDF/office text is extracted. Bookmarks fetch SVG-first favicons, <code>llms.txt</code>, sitemap and depth-1 index pages into the index field. Progress streams step-by-step with checkmarks and reasons.</td></tr>
+<tr><td>🎨 <b>Offline typography &amp; theming</b></td><td>Embedded 88 KB Open Sans WOFF2 regular/semibold, native system/dark/light color scheme with persisted HUD toggle and token-based surfaces — zero external fonts or CDNs.</td></tr>
 <tr><td>🧬 <b>Content-addressed files</b></td><td>BLAKE3-512 digest, two-hex shard layout, stream-to-<code>tmp/</code> + fsync + atomic rename, deduplication by digest. Files are never modified in place and never auto-deleted; scrub only reports damaged/missing/orphans.</td></tr>
 <tr><td>🛡️ <b>Maintenance built in</b></td><td>Daily 00:00 UTC round (or admin button): quiesce writes, integrity check, <code>VACUUM INTO</code> verified copy, zstd snapshot with verify + 0600, rotation (keep 14), expired trash purge, ANALYZE/optimize, file-store scrub.</td></tr>
 <tr><td>♿ <b>Accessible by design</b></td><td>Visually hidden semantic <code>role="tree"</code> mirror, full keyboard navigation and move/reorder alternatives (no drag-only actions), focus traps, <code>aria-live</code> announcements, ≥44 px controls, reduced-motion/reduced-transparency support, German UI.</td></tr>
@@ -165,6 +172,10 @@ graph LR
 cmd/mindstore/       entry point: env config → store → auth → hubs → HTTP → graceful shutdown
 internal/store/      CGO-free SQLite WAL, migrations, RAM images, write queue, ops, trash, maintenance
 internal/filestore/  BLAKE3-512 content-addressed object store + scrub
+internal/search/     FTS5 index rebuild/listener service + deterministic freshness
+internal/ocr/        LLM/tesseract/native OCR, PDF text+image, office extraction
+internal/checkin/    PDF sanitize/optimize, image/text recompression, step progress
+internal/enrich/     SSRF-safe favicon + llms.txt/sitemap/index crawler
 internal/realtime/   per-space seq/ring/hub, SSE frames, presence, slow-subscriber eviction
 internal/auth/       OIDC auth-code + PKCE, single-use state, 21-day signed cookie sessions
 internal/agent/      OpenAI-compatible client, citation validation, ghost suggestion parsing
@@ -186,13 +197,16 @@ assets/              hero.svg and portal screenshot for this README
 | `GET` | `/api/v1/s/{space}/events?since={seq}` | – (presence authed) | SSE hot stream with `Last-Event-ID` |
 | `GET` | `/api/v1/s/{space}/search?q=&kind=&creator=&from=&to=` | – | Title/subtitle/content/URL search with filters |
 | `GET` | `/api/v1/s/{space}/nodes/{node}` | – | Node + ancestor trail |
-| `GET` | `/api/v1/s/{space}/nodes/{node}/content` | – | Sanitized content download/inline (PDF sandboxed) |
+| `GET` | `/api/v1/s/{space}/nodes/{node}/content` | – | Decoded content download/inline (PDF sandboxed) |
+| `GET` | `/api/v1/s/{space}/nodes/{node}/favicon` | – | Cached bookmark favicon |
+| `POST` | `/api/v1/s/{space}/nodes/{node}/favicon` | session + CSRF | Upload/replace bookmark favicon |
+| `POST` | `/api/v1/s/{space}/nodes/{node}/favicon/fetch` | session + CSRF | Fetch favicon + site metadata synchronously |
 | `POST` | `/api/v1/s/{space}/nodes` | session + CSRF | Create node (plain, bookmark URL, markdown/text) |
 | `PATCH` | `/api/v1/s/{space}/nodes/{node}` | session + CSRF | Update title/subtitle/bookmark URL/markdown |
 | `PUT` | `/api/v1/s/{space}/nodes/{node}/content` | session + CSRF | Replace content (JSON markdown, raw text, multipart file) |
 | `POST` | `/api/v1/s/{space}/nodes/{node}/move` | session + CSRF | Move/reorder node, cycle/depth/capacity checked |
 | `DELETE` | `/api/v1/s/{space}/nodes/{node}` | session + CSRF | Soft delete subtree to trash |
-| `POST` | `/api/v1/s/{space}/upload` | session + CSRF | Multipart file/url/text upload with dedupe |
+| `POST` | `/api/v1/s/{space}/upload` | session + CSRF | Multipart check-in (compress/OCR/crawl), dedupe; `?progress=ndjson` streams steps |
 | `GET`/`DELETE` | `/api/v1/s/{space}/trash` | read / session | List trash, empty trash |
 | `POST`/`DELETE` | `/api/v1/s/{space}/trash/{trash}/restore`, `/trash/{trash}` | session + CSRF | Restore (optional target parent) / purge |
 | `POST`/`DELETE` | `/api/v1/s/{space}/presence` | session + CSRF | Ephemeral cursor/selection/laser/reaction, 20 Hz limit |
@@ -270,8 +284,9 @@ and embedded WebUI asset budgets + Markdown sanitizer via Node.
   and shows a clear „Anmelden derzeit nicht verfügbar“ state; there is no local password store.
 - **Presence is ephemeral.** Cursors, lasers and reactions are never persisted or replayed and need
   an authenticated SSE connection.
-- **AI is optional.** Without `OPENAPI_AGENT_URL` the Ask bar and ATLAS hide gracefully; full-text
-  search still works over titles, subtitles, Markdown and bookmark URLs.
+- **AI is optional.** Without `OPENAPI_AGENT_URL` the Ask bar and ATLAS hide gracefully; without
+  `OPENAI_OCR_URL` OCR falls back to tesseract (if installed) or the native template fallback.
+  Full-text search still works over titles, subtitles, Markdown, index fields and bookmark URLs.
 - **Files are never garbage-collected automatically.** Purging trash releases blob rows; orphaned
   files remain on disk and are reported by the maintenance scrub.
 
@@ -280,8 +295,9 @@ and embedded WebUI asset budgets + Markdown sanitizer via Node.
 Internal corporate project. Bundled dependencies keep their licenses:
 `modernc.org/sqlite` (BSD-3-Clause), `github.com/zeebo/blake3` (Apache-2.0),
 `github.com/klauspost/compress` (BSD-3-Clause), `github.com/google/uuid` (BSD-3-Clause),
-`github.com/coreos/go-oidc/v3` (Apache-2.0), `golang.org/x/oauth2` (BSD-3-Clause) — all CGO-free,
-all static-binary friendly.
+`github.com/coreos/go-oidc/v3` (Apache-2.0), `golang.org/x/oauth2` (BSD-3-Clause),
+`github.com/pdfcpu/pdfcpu` (Apache-2.0), `golang.org/x/net`/`golang.org/x/image` (BSD-3-Clause),
+embedded Open Sans WOFF2 (Apache-2.0, notice in `assets/fonts/`) — all CGO-free, all static-binary friendly.
 
 ---
 
