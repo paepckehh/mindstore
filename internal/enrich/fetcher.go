@@ -68,7 +68,7 @@ type Fetcher struct {
 func NewFetcher(allowPrivate bool) *Fetcher {
 	f := &Fetcher{AllowPrivate: allowPrivate}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil,
 		MaxIdleConns:          8,
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
@@ -384,13 +384,21 @@ func (f *Fetcher) FetchFavicon(ctx context.Context, rawURL string) (*Favicon, er
 		return nil, err
 	}
 	page := PageData{BaseURL: u.String()}
-	body, _, _, pageErr := f.fetchLimited(ctx, u.String(), "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5", maxHTMLBytes)
+	body, _, finalURL, pageErr := f.fetchLimited(ctx, u.String(), "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5", maxHTMLBytes)
 	if pageErr == nil {
-		page = ParsePage(u.String(), body)
+		base := finalURL
+		if base == "" {
+			base = u.String()
+		}
+		page = ParsePage(base, body)
 	}
 	candidates := append([]IconLink(nil), page.Icons...)
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Score > candidates[j].Score })
-	fallback := u.ResolveReference(&url.URL{Path: "/favicon.ico"}).String()
+	baseU, err := url.Parse(page.BaseURL)
+	if err != nil || baseU.Host == "" {
+		baseU = u
+	}
+	fallback := baseU.ResolveReference(&url.URL{Path: "/favicon.ico"}).String()
 	candidates = append(candidates, IconLink{URL: fallback, Type: "image/x-icon"})
 	seen := map[string]bool{}
 	var lastErr error = pageErr

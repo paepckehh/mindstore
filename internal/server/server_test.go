@@ -989,3 +989,31 @@ func TestUploadProgressCompressionOCRAndIndex(t *testing.T) {
 		t.Fatalf("OCR digits not searchable: %v", sr3)
 	}
 }
+
+func TestPutContentReplacesSupplementalIndexText(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	c := e.cookie(t, "alice@example.com", false)
+	base := e.httpS.URL + "/api/v1/s/" + store.DefaultSpaceID.String()
+	node := nodeMap(t, doReq(t, "POST", base+"/nodes", c, map[string]any{"title": "Notiz", "markdown": "alter inhalt", "index_text": "alterbegriff"}, true, ""))
+	id := node["id"].(string)
+	sr := readJSON(t, doReq(t, "GET", base+"/search?q=alterbegriff", nil, nil, false, ""))
+	if len(sr["results"].([]any)) != 1 {
+		t.Fatalf("index text not searchable: %v", sr)
+	}
+	put := doReq(t, "PUT", base+"/nodes/"+id+"/content", c, map[string]any{"markdown": "neuer inhalt hier"}, true, "")
+	if put.StatusCode != 200 {
+		b, _ := io.ReadAll(put.Body)
+		t.Fatalf("put status %d %s", put.StatusCode, b)
+	}
+	put.Body.Close()
+	sr2 := readJSON(t, doReq(t, "GET", base+"/search?q=alterbegriff", nil, nil, false, ""))
+	if len(sr2["results"].([]any)) != 0 {
+		t.Fatalf("stale index text remained: %v", sr2)
+	}
+	sr3 := readJSON(t, doReq(t, "GET", base+"/search?q=neuer", nil, nil, false, ""))
+	if len(sr3["results"].([]any)) != 1 {
+		t.Fatalf("new markdown not searchable: %v", sr3)
+	}
+}

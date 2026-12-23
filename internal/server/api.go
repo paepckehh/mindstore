@@ -652,10 +652,8 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request) {
 		op.ContentSize = size
 		op.ContentMediaType = res.Media
 		op.ContentEncoding = res.Encoding
-		if res.IndexText != "" {
-			op.SetIndex = true
-			op.IndexText = res.IndexText
-		}
+		op.SetIndex = true
+		op.IndexText = res.IndexText
 	case strings.HasPrefix(ct, "application/json"):
 		var req struct {
 			Markdown *string `json:"markdown"`
@@ -679,6 +677,8 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request) {
 			op.ContentMediaType = "text/markdown; charset=utf-8"
 			op.ContentEncoding = enc
 		}
+		op.SetIndex = true
+		op.IndexText = ""
 	default:
 		r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 		b, err := io.ReadAll(r.Body)
@@ -698,6 +698,8 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request) {
 			op.ContentMediaType = "text/markdown; charset=utf-8"
 			op.ContentEncoding = enc
 		}
+		op.SetIndex = true
+		op.IndexText = ""
 	}
 	if err := s.st.Do(r.Context(), op); err != nil {
 		writeStoreErr(w, err)

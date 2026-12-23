@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -99,7 +100,11 @@ func (s *Store) ReadContent(ctx context.Context, fs *filestore.Store, hash Sum, 
 		return nil, info, err
 	}
 	if max > 0 && int64(len(out)) > max {
-		out = out[:max]
+		cut := int(max)
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut]
 	}
 	return out, info, nil
 }

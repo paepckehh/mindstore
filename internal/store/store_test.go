@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
@@ -441,6 +442,9 @@ func TestMaintenanceBackupRotateScrub(t *testing.T) {
 	if rep.Snapshot == "" {
 		t.Fatalf("no snapshot: %+v", rep.Steps)
 	}
+	if rep.DurationMS < 0 || rep.DurationMS > 60_000 {
+		t.Fatalf("invalid maintenance duration: %d ms", rep.DurationMS)
+	}
 	info, err := os.Stat(rep.Snapshot)
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("snapshot mode: %v %v", info, err)
@@ -578,5 +582,32 @@ func TestIndexTextRoundtripAndMigrationSchema(t *testing.T) {
 		if a[i] != b[i] {
 			t.Fatalf("schema mismatch at %d: %q != %q", i, a[i], b[i])
 		}
+	}
+}
+
+func TestBookmarkURLTrimmedAndReadContentUTF8(t *testing.T) {
+	t.Parallel()
+	st, ctx := testStore(t)
+	bm := mustCreate(t, st, ctx, &Op{Title: "BM", Kind: KindBookmark, Bookmark: &Bookmark{URL: "  https://example.com/a  "}})
+	if bm.Bookmark == nil || bm.Bookmark.URL != "https://example.com/a" {
+		t.Fatalf("url not trimmed: %+v", bm.Bookmark)
+	}
+	text := strings.Repeat("äöüß ", 500)
+	data, enc := CompressTextContent([]byte(text))
+	if enc != "zstd" {
+		t.Fatalf("expected zstd, got %q", enc)
+	}
+	fs, err := filestore.New(filepath.Join(t.TempDir(), "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, size, err := fs.PutBytes(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := mustCreate(t, st, ctx, &Op{Title: "MD", Kind: KindMarkdown, Content: sum, ContentSize: size, ContentMediaType: "text/markdown", ContentEncoding: enc})
+	got, _, err := st.ReadContent(ctx, fs, n.Content, 5)
+	if err != nil || !utf8.Valid(got) || len(got) == 0 {
+		t.Fatalf("invalid utf8 truncation: %q err=%v", got, err)
 	}
 }

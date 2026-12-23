@@ -119,3 +119,28 @@ func TestEnrichBookmarkStoresFaviconAndIndex(t *testing.T) {
 		t.Fatalf("favicon media=%q err=%v", media, err)
 	}
 }
+
+func TestFetchFaviconFollowsRedirectBaseURL(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/sub/", http.StatusFound)
+	})
+	mux.HandleFunc("/sub/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, `<html><head><title>Sub</title><link rel="icon" href="icon.png" type="image/png"></head></html>`)
+	})
+	mux.HandleFunc("/sub/icon.png", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(png1x1)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	fav, err := NewFetcher(true).FetchFavicon(context.Background(), srv.URL+"/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fav.Media != "image/png" || fav.Page.Title != "Sub" {
+		t.Fatalf("redirect favicon: %+v", fav)
+	}
+}

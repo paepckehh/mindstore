@@ -68,6 +68,8 @@ type Store struct {
 	pubMu     sync.RWMutex
 	publisher func(space uuid.UUID, changes []Change)
 	listeners []func(space uuid.UUID, changes []Change)
+
+	maint maintState
 }
 
 func Open(path string) (*Store, error) {

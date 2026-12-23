@@ -52,18 +52,8 @@ type maintState struct {
 	lastDone time.Time
 }
 
-var maintStateMu sync.Mutex
-var maintStates = map[*Store]*maintState{}
-
 func maintStateOf(s *Store) *maintState {
-	maintStateMu.Lock()
-	defer maintStateMu.Unlock()
-	m := maintStates[s]
-	if m == nil {
-		m = &maintState{}
-		maintStates[s] = m
-	}
-	return m
+	return &s.maint
 }
 
 func (s *Store) LastMaintenance() *MaintenanceReport {
@@ -90,6 +80,7 @@ func (s *Store) RunMaintenance(ctx context.Context, cfg MaintenanceConfig) (*Mai
 	if cfg.TrashTTL <= 0 {
 		cfg.TrashTTL = 30 * 24 * time.Hour
 	}
+	t0 := time.Now()
 	start := cfg.Now().UTC()
 	rep := &MaintenanceReport{StartedAt: start}
 	step := func(name string, fn func() (string, error)) bool {
@@ -281,7 +272,7 @@ func (s *Store) RunMaintenance(ctx context.Context, cfg MaintenanceConfig) (*Mai
 		return fmt.Sprintf("checked %d damaged %d missing %d orphan %d", sc.Checked, len(sc.Damaged), len(sc.Missing), len(sc.Orphan)), nil
 	})
 
-	rep.DurationMS = time.Since(start).Milliseconds()
+	rep.DurationMS = time.Since(t0).Milliseconds()
 	cp := *rep
 	ms.last = &cp
 	ms.lastDone = start

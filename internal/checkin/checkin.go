@@ -15,7 +15,9 @@ import (
 	"strings"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
 
 	"paepcke.de/mindstore/internal/ocr"
 	"paepcke.de/mindstore/internal/store"
@@ -199,11 +201,13 @@ func recompressImage(data []byte, media, format string) ([]byte, string, string,
 		data  []byte
 		media string
 	}
-	if jpg, ok := encodeJPEG(img); ok {
-		candidates = append(candidates, struct {
-			data  []byte
-			media string
-		}{jpg, "image/jpeg"})
+	if imageOpaque(img) {
+		if jpg, ok := encodeJPEG(img); ok {
+			candidates = append(candidates, struct {
+				data  []byte
+				media string
+			}{jpg, "image/jpeg"})
+		}
 	}
 	var pngBuf bytes.Buffer
 	enc := png.Encoder{CompressionLevel: png.BestCompression}
@@ -227,6 +231,21 @@ func recompressImage(data []byte, media, format string) ([]byte, string, string,
 		return data, media, bestLabel, nil
 	}
 	return bestData, bestMedia, bestLabel, nil
+}
+
+func imageOpaque(img image.Image) bool {
+	b := img.Bounds()
+	if o, ok := img.(interface{ Opaque() bool }); ok {
+		return o.Opaque()
+	}
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if _, _, _, a := img.At(x, y).RGBA(); a != 0xffff {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func encodeJPEG(img image.Image) ([]byte, bool) {
@@ -253,7 +272,6 @@ func (p *Processor) processPDF(ctx context.Context, data []byte, out func(Step))
 
 	emit(out, Step{ID: "sanitize", Label: "PDF bereinigen", Status: "running"})
 	finalData := append([]byte(nil), data...)
-	optErr := error(nil)
 	optDetail := ""
 	optWhy := "Archiv-PDF: JavaScript, Aktionen, Formulare, Anhänge und Metadaten entfernt, Objekte neu komprimiert"
 	if len(active) == 0 {
@@ -261,7 +279,6 @@ func (p *Processor) processPDF(ctx context.Context, data []byte, out func(Step))
 	}
 	sanitized, err := sanitizeAndOptimizePDF(ctx, data)
 	if err != nil || len(sanitized) == 0 {
-		optErr = err
 		if err == nil {
 			err = errors.New("leeres Ergebnis")
 		}
@@ -289,7 +306,6 @@ func (p *Processor) processPDF(ctx context.Context, data []byte, out func(Step))
 		}
 	}
 	emit(out, Step{ID: "index", Label: "Indexfeld", Status: "done", Detail: "PDF-Text ins zstd-komprimierte Indexfeld übernommen", Why: "Volltextsuche über PDF-Inhalte"})
-	_ = optErr
 	return Result{Data: finalData, Media: "application/pdf", IndexText: indexText, OCREngine: engineName}, nil
 }
 
@@ -339,6 +355,13 @@ func sanitizeAndOptimizePDF(ctx context.Context, data []byte) ([]byte, error) {
 	}
 	_ = pctx.XRefTable.RemoveNameTree(ctx, "JavaScript")
 	_ = pctx.XRefTable.RemoveNameTree(ctx, "EmbeddedFiles")
+	if pctx.PageCount > 0 {
+		pages := types.IntSet{}
+		for i := 1; i <= pctx.PageCount; i++ {
+			pages[i] = true
+		}
+		_, _ = pdfcpu.RemoveAnnotations(ctx, pctx, pages, nil, nil, false)
+	}
 	pctx.XRefTable.Info = nil
 	pctx.XRefTable.Title, pctx.XRefTable.Subject, pctx.XRefTable.Author = "", "", ""
 	pctx.XRefTable.Creator, pctx.XRefTable.Producer, pctx.XRefTable.Keywords = "", "", ""

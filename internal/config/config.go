@@ -69,8 +69,8 @@ func FromEnv() (*Config, error) {
 		AgentURL:         strings.TrimRight(os.Getenv("OPENAPI_AGENT_URL"), "/"),
 		AgentToken:       os.Getenv("OPENAPI_AGENT_TOKEN"),
 		AgentModel:       env("OPENAPI_AGENT_MODEL", "latest"),
-		OCRURL:           strings.TrimRight(os.Getenv("OPENAI_OCR_URL"), "/"),
-		OCRToken:         os.Getenv("OPENAI_OCR_TOKEN"),
+		OCRURL:           strings.TrimRight(envFirst("OPENAI_OCR_URL", "OPENAI_OCR_BASE_URL"), "/"),
+		OCRToken:         envFirst("OPENAI_OCR_TOKEN", "OPENAI_OCR_API_KEY"),
 		OCRModel:         env("OPENAI_OCR_MODEL", "latest"),
 		OCRLang:          os.Getenv("MINDSTORE_OCR_LANG"),
 		Repo:             os.Getenv("MINDSTORE_REPO"),
@@ -124,6 +124,15 @@ func (c *Config) loadSessionKey() error {
 	}
 	c.SessionKey = key
 	return nil
+}
+
+func envFirst(keys ...string) string {
+	for _, k := range keys {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func env(key, def string) string {

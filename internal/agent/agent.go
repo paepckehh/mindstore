@@ -86,9 +86,10 @@ func (c *Client) Ask(ctx context.Context, spaceName, question string, nodes []Co
 			sb.WriteString(" — " + n.Subtitle)
 		}
 		if n.Text != "" {
+			r := []rune(n.Text)
 			text := n.Text
-			if len(text) > 600 {
-				text = text[:600] + "…"
+			if len(r) > 600 {
+				text = string(r[:600]) + "…"
 			}
 			sb.WriteString(" :: " + strings.ReplaceAll(text, "\n", " "))
 		}

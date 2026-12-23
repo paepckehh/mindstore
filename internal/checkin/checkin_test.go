@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -132,5 +133,36 @@ func TestProcessPDFSanitizeAndOptimize(t *testing.T) {
 	}
 	if !strings.Contains(res.IndexText, "Hallo PDF") {
 		t.Fatalf("pdf text not extracted: %q", res.IndexText)
+	}
+}
+
+func TestRecompressPreservesTransparency(t *testing.T) {
+	t.Parallel()
+	img := image.NewNRGBA(image.Rect(0, 0, 96, 96))
+	rng := rand.New(rand.NewSource(7))
+	for y := 0; y < 96; y++ {
+		for x := 0; x < 96; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(rng.Intn(256)), G: uint8(rng.Intn(256)), B: uint8(rng.Intn(256)), A: 128})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	p := New(nil)
+	res, err := p.Process(context.Background(), store.KindPlain, "image/png", buf.Bytes(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Media != "image/png" {
+		t.Fatalf("transparent image converted to %s (alpha lost)", res.Media)
+	}
+	decoded, err := png.Decode(bytes.NewReader(res.Data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, a := decoded.At(10, 10).RGBA()
+	if a != 0x8080 && a>>8 != 128 {
+		t.Fatalf("alpha channel lost: a=%v", a)
 	}
 }

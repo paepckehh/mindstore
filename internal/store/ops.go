@@ -421,6 +421,7 @@ func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	}
 	if op.Bookmark != nil {
 		bm := *op.Bookmark
+		bm.URL = strings.TrimSpace(bm.URL)
 		if bm.CheckedAt.IsZero() {
 			bm.CheckedAt = now
 		}
@@ -509,6 +510,7 @@ func opUpdateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		}
 		if op.Bookmark != nil {
 			bm := *op.Bookmark
+			bm.URL = strings.TrimSpace(bm.URL)
 			if bm.CheckedAt.IsZero() {
 				bm.CheckedAt = now
 			}

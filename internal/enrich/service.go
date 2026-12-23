@@ -138,12 +138,12 @@ func (s *Service) EnrichBookmark(ctx context.Context, space, nodeID uuid.UUID) (
 	s.track(n)
 	fctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	fav, err := s.fetcher.FetchFavicon(fctx, n.Bookmark.URL)
+	fav, err := s.fetcher.FetchFavicon(fctx, strings.TrimSpace(n.Bookmark.URL))
 	if err != nil {
 		return nil, err
 	}
 	fctx2, cancelCrawl := context.WithTimeout(ctx, 20*time.Second)
-	crawl := s.fetcher.CrawlSite(fctx2, n.Bookmark.URL, fav.Page)
+	crawl := s.fetcher.CrawlSite(fctx2, strings.TrimSpace(n.Bookmark.URL), fav.Page)
 	cancelCrawl()
 	sum, _, err := s.fs.PutBytes(fav.Data)
 	if err != nil {

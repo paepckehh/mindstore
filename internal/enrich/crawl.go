@@ -33,7 +33,10 @@ func sameSite(rawBase, candidate string) bool {
 // CrawlSite fetches llms.txt, sitemap.xml and entry/index pages of a site (depth 1).
 func (f *Fetcher) CrawlSite(ctx context.Context, rawURL string, home PageData) SiteCrawl {
 	var crawl SiteCrawl
-	base, err := url.Parse(rawURL)
+	if strings.TrimSpace(home.BaseURL) != "" {
+		rawURL = home.BaseURL
+	}
+	base, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return crawl
 	}
