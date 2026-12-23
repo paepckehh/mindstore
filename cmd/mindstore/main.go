@@ -17,6 +17,7 @@ import (
 	"paepcke.de/mindstore/internal/config"
 	"paepcke.de/mindstore/internal/filestore"
 	"paepcke.de/mindstore/internal/realtime"
+	"paepcke.de/mindstore/internal/search"
 	"paepcke.de/mindstore/internal/server"
 	"paepcke.de/mindstore/internal/store"
 	"paepcke.de/mindstore/internal/version"
@@ -68,7 +69,12 @@ func main() {
 	hubs := realtime.NewManager()
 	defer hubs.Close()
 	server.WirePublisher(st, hubs)
-	srv, err := server.New(cfg, st, fst, a, hubs, ag, logger)
+	idx := search.New(st, fst, logger)
+	if err := idx.Start(rootCtx); err != nil {
+		logger.Error("search index setup failed", "error", err)
+		os.Exit(1)
+	}
+	srv, err := server.New(cfg, st, fst, a, hubs, ag, idx, logger)
 	if err != nil {
 		logger.Error("server setup failed", "error", err)
 		os.Exit(1)

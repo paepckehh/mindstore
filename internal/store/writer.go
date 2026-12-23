@@ -28,6 +28,9 @@ const (
 	OpPurgeTrash
 	OpCreateSpace
 	OpRenameSpace
+	OpIndexNode
+	OpDeleteIndex
+	OpResetIndex
 )
 
 type Op struct {
@@ -46,6 +49,9 @@ type Op struct {
 	SetSubtitle      bool
 	SetContent       bool
 	SetBookmark      bool
+	SetIndex         bool
+	IndexText        string
+	Body             string
 	Bookmark         *Bookmark
 	Actor            string
 	TrashID          uuid.UUID
@@ -304,9 +310,16 @@ func (w *Writer) reloadAll(spaces map[uuid.UUID]bool) error {
 	return nil
 }
 
+func isIndexOp(t OpType) bool {
+	return t == OpIndexNode || t == OpDeleteIndex || t == OpResetIndex
+}
+
 func affectedSpaces(ops []*Op, changes []Change) map[uuid.UUID]bool {
 	out := map[uuid.UUID]bool{}
 	for _, op := range ops {
+		if isIndexOp(op.Type) {
+			continue
+		}
 		if op.Space != uuid.Nil {
 			out[op.Space] = true
 		}

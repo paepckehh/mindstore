@@ -22,6 +22,7 @@ import (
 	"paepcke.de/mindstore/internal/agent"
 	"paepcke.de/mindstore/internal/filestore"
 	"paepcke.de/mindstore/internal/realtime"
+	"paepcke.de/mindstore/internal/search"
 	"paepcke.de/mindstore/internal/store"
 	"paepcke.de/mindstore/internal/version"
 )
@@ -166,8 +167,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_ = space
-	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	started := time.Now()
+	qRaw := strings.TrimSpace(r.URL.Query().Get("q"))
+	q := strings.ToLower(qRaw)
 	kindFilter := r.URL.Query().Get("kind")
 	creator := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("creator")))
 	from, _ := parseTimeFilter(r.URL.Query().Get("from"), false)
@@ -185,8 +187,55 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Node    *store.Node `json:"node"`
 		Match   string      `json:"match"`
 		Excerpt string      `json:"excerpt,omitempty"`
+		Fields  []string    `json:"fields,omitempty"`
 	}
 	var results []result
+	if q != "" && s.search != nil {
+		if match := store.BuildFTSQuery(q); match != "" {
+			_ = s.search.WaitIdle(r.Context(), 2*time.Second)
+			hits, err := s.st.SearchFTS(r.Context(), space, match, store.SearchFilter{
+				Kinds: kinds, Creator: creator, From: from, To: to,
+			}, 2000)
+			if err == nil {
+				for _, h := range hits {
+					n, ok := img.Nodes[h.NodeID]
+					if !ok {
+						continue
+					}
+					matchField, excerpt := "", ""
+					for _, field := range h.Matched {
+						matchField = field
+						switch field {
+						case "title":
+							excerpt = h.Title
+						case "subtitle":
+							excerpt = h.Subtitle
+						case "content":
+							excerpt = h.Body
+						case "index":
+							excerpt = h.Index
+						}
+						if excerpt != "" {
+							break
+						}
+					}
+					if matchField == "" {
+						matchField = "content"
+					}
+					results = append(results, result{Node: n, Match: matchField, Excerpt: excerpt, Fields: h.Matched})
+					if len(results) >= 200 {
+						break
+					}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"query": q, "results": nonNilResults(results), "terms": search.QueryTerms(qRaw),
+					"took_ms": time.Since(started).Milliseconds(),
+				})
+				return
+			}
+			s.logger.Warn("fts search failed, falling back", "error", err)
+		}
+	}
 	for _, n := range img.Ordered() {
 		if kinds != nil && !kinds[int(n.Kind)] {
 			continue
@@ -214,20 +263,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 				text := string(b)
 				if idx := strings.Index(strings.ToLower(text), q); idx >= 0 {
 					match = "content"
-					start := idx - 60
-					if start < 0 {
-						start = 0
-					}
-					end := idx + len(q) + 120
-					if end > len(text) {
-						end = len(text)
-					}
-					excerpt = strings.ReplaceAll(text[start:end], "\n", " ")
+					excerpt = excerptAround(text, idx, len(q))
 				}
 			}
 		} else if n.Bookmark != nil && strings.Contains(strings.ToLower(n.Bookmark.URL), q) {
 			match = "bookmark"
 			excerpt = n.Bookmark.URL
+		} else if idxText := n.IndexText(); idxText != "" {
+			if idx := strings.Index(strings.ToLower(idxText), q); idx >= 0 {
+				match = "index"
+				excerpt = excerptAround(idxText, idx, len(q))
+			}
 		}
 		if match == "" {
 			continue
@@ -240,7 +286,29 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if len(results) > 200 {
 		results = results[:200]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"query": q, "results": results})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"query": q, "results": nonNilResults(results), "terms": search.QueryTerms(qRaw),
+		"took_ms": time.Since(started).Milliseconds(),
+	})
+}
+
+func nonNilResults[T any](v []T) []T {
+	if v == nil {
+		return []T{}
+	}
+	return v
+}
+
+func excerptAround(text string, idx, matchLen int) string {
+	start := max(0, idx-60)
+	end := min(len(text), idx+matchLen+120)
+	for start > 0 && !utf8.RuneStart(text[start]) {
+		start--
+	}
+	for end < len(text) && !utf8.RuneStart(text[end]) {
+		end++
+	}
+	return strings.ReplaceAll(text[start:end], "\n", " ")
 }
 
 func parseTimeFilter(v string, endOfDay bool) (time.Time, error) {
@@ -325,6 +393,7 @@ type createNodeReq struct {
 	URL         string          `json:"url"`
 	Markdown    *string         `json:"markdown"`
 	Text        string          `json:"text"`
+	IndexText   string          `json:"index_text"`
 }
 
 func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
@@ -349,6 +418,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	op := &store.Op{
 		Type: store.OpCreateNode, Space: space, Parent: parent, Pos: req.Pos,
 		Title: req.Title, Subtitle: req.Subtitle, Actor: sess.Email,
+		IndexText: req.IndexText,
 	}
 	kind := store.KindPlain
 	if req.Kind != nil {
@@ -466,6 +536,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		URL           *string `json:"url"`
 		ClearBookmark bool    `json:"clear_bookmark"`
 		Markdown      *string `json:"markdown"`
+		IndexText     *string `json:"index_text"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -502,6 +573,10 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 			op.ContentSize = size
 			op.ContentMediaType = "text/markdown; charset=utf-8"
 		}
+	}
+	if req.IndexText != nil {
+		op.SetIndex = true
+		op.IndexText = *req.IndexText
 	}
 	if err := s.st.Do(r.Context(), op); err != nil {
 		writeStoreErr(w, err)

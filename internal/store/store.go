@@ -29,7 +29,23 @@ type migration struct {
 	apply   func(tx *sql.Tx) error
 }
 
-var migrations = []migration{}
+var migrations = []migration{
+	{version: 2, apply: func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`ALTER TABLE nodes ADD COLUMN index_text BLOB`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`CREATE VIRTUAL TABLE node_fts USING fts5(
+			node_id UNINDEXED,
+			space_id UNINDEXED,
+			title,
+			subtitle,
+			body,
+			index_text,
+			tokenize = 'unicode61 remove_diacritics 2'
+		)`)
+		return err
+	}},
+}
 
 type spaceSlot struct {
 	img atomic.Pointer[Image]
@@ -47,6 +63,7 @@ type Store struct {
 
 	pubMu     sync.RWMutex
 	publisher func(space uuid.UUID, changes []Change)
+	listeners []func(space uuid.UUID, changes []Change)
 }
 
 func Open(path string) (*Store, error) {
@@ -272,12 +289,30 @@ func (s *Store) SetPublisher(fn func(space uuid.UUID, changes []Change)) {
 	s.pubMu.Unlock()
 }
 
+// AddChangeListener registers a non-blocking observer called after commit and
+// image swap. Listeners must not write to the store synchronously.
+func (s *Store) AddChangeListener(fn func(space uuid.UUID, changes []Change)) {
+	if fn == nil {
+		return
+	}
+	s.pubMu.Lock()
+	s.listeners = append(s.listeners, fn)
+	s.pubMu.Unlock()
+}
+
 func (s *Store) publish(space uuid.UUID, changes []Change) {
+	if len(changes) == 0 {
+		return
+	}
 	s.pubMu.RLock()
 	fn := s.publisher
+	listeners := append([]func(space uuid.UUID, changes []Change){}, s.listeners...)
 	s.pubMu.RUnlock()
-	if fn != nil && len(changes) > 0 {
+	if fn != nil {
 		fn(space, changes)
+	}
+	for _, l := range listeners {
+		l(space, changes)
 	}
 }
 

@@ -26,6 +26,7 @@ import (
 	"paepcke.de/mindstore/internal/config"
 	"paepcke.de/mindstore/internal/filestore"
 	"paepcke.de/mindstore/internal/realtime"
+	"paepcke.de/mindstore/internal/search"
 	"paepcke.de/mindstore/internal/store"
 )
 
@@ -69,13 +70,22 @@ func newTestEnv(t *testing.T, withAgent bool) *testEnv {
 	}
 	hubs := realtime.NewManager()
 	WirePublisher(st, hubs)
+	idxCtx, idxCancel := context.WithCancel(context.Background())
+	idx := search.New(st, fs, nil)
+	if err := idx.Start(idxCtx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		idxCancel()
+		<-idx.Done()
+	})
 	var ag *agent.Client
 	if withAgent {
 		ag, _ = agent.New(agent.Config{URL: "http://127.0.0.1:1", Token: "x", Model: "m"})
 		_ = ag
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv, err := New(cfg, st, fs, a, hubs, nil, logger)
+	srv, err := New(cfg, st, fs, a, hubs, nil, idx, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,7 +693,7 @@ func TestAskStreamingAndAgentErrors(t *testing.T) {
 	r.Body.Close()
 	// configure agent
 	ag, _ := agent.New(agent.Config{URL: upstream.URL, Token: "tok", Model: "m"})
-	srv2, err := New(e.cfg, e.st, e.fs, e.auth, e.hubs, ag, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv2, err := New(e.cfg, e.st, e.fs, e.auth, e.hubs, ag, e.srv.search, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

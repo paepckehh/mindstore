@@ -2,14 +2,17 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
 
 	"paepcke.de/mindstore/internal/filestore"
 )
@@ -498,5 +501,82 @@ func TestPostCommitReloadFailureDoesNotReplay(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("committed op replayed after reload failure: count=%d", count)
+	}
+}
+
+func TestIndexTextRoundtripAndMigrationSchema(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "old.db")
+	old, err := sql.Open("sqlite", "file:"+filepath.ToSlash(oldPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(schemaSQL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = old.Close()
+	st, err := Open(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	text := strings.Repeat("Suchbegriff Schlüsselwort ", 5000)
+	n := mustCreate(t, st, ctx, &Op{Title: "Index", Kind: KindPlain, IndexText: text})
+	if got := n.IndexText(); got != text {
+		t.Fatalf("index text roundtrip mismatch: got %d bytes", len(got))
+	}
+	var raw []byte
+	if err := st.readerDB.QueryRow(`SELECT index_text FROM nodes WHERE id = ?`, n.ID[:]).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) == 0 || len(raw) >= len(text)/10 {
+		t.Fatalf("index_text not compressed: %d bytes", len(raw))
+	}
+	var ftsCount int
+	if err := st.readerDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name='node_fts'`).Scan(&ftsCount); err != nil || ftsCount != 1 {
+		t.Fatalf("fts table missing: %d %v", ftsCount, err)
+	}
+	_ = st.Close()
+	// fresh vs upgraded schema must match
+	freshPath := filepath.Join(dir, "fresh.db")
+	fresh, err := Open(freshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemaOf := func(db *sql.DB) []string {
+		rows, err := db.Query(`SELECT type || ':' || name || ':' || COALESCE(sql,'') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, v)
+		}
+		return out
+	}
+	upgraded2, err := Open(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded2.Close()
+	defer fresh.Close()
+	a := schemaOf(fresh.writerDB)
+	b := schemaOf(upgraded2.writerDB)
+	if len(a) != len(b) {
+		t.Fatalf("schema mismatch: fresh=%v upgraded=%v", a, b)
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			t.Fatalf("schema mismatch at %d: %q != %q", i, a[i], b[i])
+		}
 	}
 }

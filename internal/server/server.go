@@ -25,6 +25,7 @@ import (
 	"paepcke.de/mindstore/internal/config"
 	"paepcke.de/mindstore/internal/filestore"
 	"paepcke.de/mindstore/internal/realtime"
+	"paepcke.de/mindstore/internal/search"
 	"paepcke.de/mindstore/internal/store"
 	"paepcke.de/mindstore/internal/version"
 	"paepcke.de/mindstore/internal/webui"
@@ -40,6 +41,7 @@ type Server struct {
 	auth    *auth.Auth
 	hubs    *realtime.Manager
 	agent   *agent.Client
+	search  *search.Service
 	logger  *slog.Logger
 	started time.Time
 	webFS   fs.FS
@@ -55,7 +57,7 @@ type rateBucket struct {
 	last   time.Time
 }
 
-func New(cfg *config.Config, st *store.Store, fst *filestore.Store, a *auth.Auth, hubs *realtime.Manager, ag *agent.Client, logger *slog.Logger) (*Server, error) {
+func New(cfg *config.Config, st *store.Store, fst *filestore.Store, a *auth.Auth, hubs *realtime.Manager, ag *agent.Client, idx *search.Service, logger *slog.Logger) (*Server, error) {
 	if cfg == nil || st == nil || fst == nil || a == nil || hubs == nil || logger == nil {
 		return nil, errors.New("server: missing dependency")
 	}
@@ -68,7 +70,7 @@ func New(cfg *config.Config, st *store.Store, fst *filestore.Store, a *auth.Auth
 		return nil, fmt.Errorf("webui index: %w", err)
 	}
 	s := &Server{
-		cfg: cfg, st: st, fs: fst, auth: a, hubs: hubs, agent: ag, logger: logger,
+		cfg: cfg, st: st, fs: fst, auth: a, hubs: hubs, agent: ag, search: idx, logger: logger,
 		started: time.Now(), webFS: sub, index: index, pres: map[string]*rateBucket{},
 	}
 	s.mux = http.NewServeMux()
