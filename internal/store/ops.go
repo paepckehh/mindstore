@@ -866,6 +866,12 @@ func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	targetParent := root.Parent
 	if op.UseTargetParent {
 		targetParent = op.TargetParent
+	} else {
+		if _, err := loadNodeTx(tx, op.Space, targetParent); errors.Is(err, ErrNotFound) {
+			targetParent = uuid.Nil
+		} else if err != nil {
+			return nil, err
+		}
 	}
 	var targetNode *Node
 	var newBase, targetCount int

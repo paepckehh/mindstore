@@ -104,6 +104,7 @@ MINDSTORE_LOGIN_LINE1='Willkommen im Mindstore.' \
 | `MINDSTORE_STORE_DIR` | `<DB_DIR>/store` | Content-addressed BLAKE3-512 file store |
 | `MINDSTORE_SESSION_KEY` | derived or persisted `session.key` | HMAC-SHA256 session cookie key (≥32 chars) |
 | `MINDSTORE_REPO` | – | Shown in config metadata for deployments |
+| `MINDSTORE_TRASH_TTL` | `720h` (30d) | Trash auto-purge age; a negative value disables automatic purging |
 | `BRAND_NAME` | `mindstore` | Product/brand name in HUD and login popover |
 | `BRAND_COMPANY_NAME` | – | Company line under the brand |
 | `BRAND_LOGO_URL` | – | Light brand logo URL (origin added to CSP `img-src`) |

@@ -48,8 +48,9 @@ type Server struct {
 	index   []byte
 	mux     *http.ServeMux
 
-	presMu sync.Mutex
-	pres   map[string]*rateBucket
+	presMu   sync.Mutex
+	pres     map[string]*rateBucket
+	favFetch map[string]*rateBucket
 }
 
 type rateBucket struct {
@@ -72,7 +73,7 @@ func New(cfg *config.Config, st *store.Store, fst *filestore.Store, a *auth.Auth
 	s := &Server{
 		cfg: cfg, st: st, fs: fst, auth: a, hubs: hubs, agent: ag, search: idx, enrich: enr, ocr: ocrEngine,
 		checkin: checkin.New(ocrEngine), logger: logger,
-		started: time.Now(), webFS: sub, index: index, pres: map[string]*rateBucket{},
+		started: time.Now(), webFS: sub, index: index, pres: map[string]*rateBucket{}, favFetch: map[string]*rateBucket{},
 	}
 	s.mux = http.NewServeMux()
 	s.routes()

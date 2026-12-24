@@ -134,7 +134,7 @@ func maintenanceLoop(ctx context.Context, st *store.Store, cfg *config.Config, f
 		case <-timer.C:
 		}
 		mctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-		rep, err := st.RunMaintenance(mctx, store.MaintenanceConfig{BackupDir: cfg.DBBackupDir, FileStore: fst})
+		rep, err := st.RunMaintenance(mctx, store.MaintenanceConfig{BackupDir: cfg.DBBackupDir, FileStore: fst, TrashTTL: cfg.TrashTTL})
 		cancel()
 		if err != nil {
 			logger.Error("maintenance failed", "error", err)

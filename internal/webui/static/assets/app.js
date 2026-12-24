@@ -472,9 +472,14 @@ async function loadSnapshot(spaceId) {
   state.spaceId = spaceId;
   state.spaceName = meta?.space?.name || spaceId;
   state.seq = Number(meta?.seq) || 0;
+  const pendingKeep = new Map();
+  for (const id of state.pendingNodes) {
+    const n = state.nodes.get(id);
+    if (n && !nodes.has(id)) pendingKeep.set(id, n);
+  }
   state.nodes = nodes;
+  for (const [id, n] of pendingKeep) state.nodes.set(id, n);
   state.mdTexts.clear();
-  state.pendingNodes.clear();
   if (meta?.auth) setAuthFromConfig(meta.auth);
   rebuildIndex();
   if (state.focusId && !state.nodes.has(state.focusId)) state.focusId = null;
@@ -1756,6 +1761,8 @@ async function createNode({ parentId = '', title, subtitle = '', kind = 2, pos =
     state.pendingNodes.delete(tempId);
     rebuildIndex();
     if (state.focusId === tempId) state.focusId = parentId || null;
+    if (state.selectedId === tempId) state.selectedId = state.focusId || null;
+    updateURL(true);
     scene?.update();
     renderTrail();
     renderSemanticTree();
@@ -3228,6 +3235,7 @@ async function switchSpace(spaceId, urlState = null) {
   if (!spaceId) return;
   closeFind();
   closeStage();
+  if (state.rt) { state.rt.close(); state.rt = null; }
   state.editingMarkdown = false;
   state.focusId = null;
   state.open = new Set();
@@ -3302,6 +3310,7 @@ async function boot() {
     minimap: $('minimap'),
     app: {
       state,
+      getChildren,
       onSceneRender,
       focusNode,
       toggleOpen,

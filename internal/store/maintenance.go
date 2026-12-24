@@ -77,7 +77,9 @@ func (s *Store) RunMaintenance(ctx context.Context, cfg MaintenanceConfig) (*Mai
 	if cfg.KeepSnapshots <= 0 {
 		cfg.KeepSnapshots = 14
 	}
-	if cfg.TrashTTL <= 0 {
+	if cfg.TrashTTL < 0 {
+		cfg.TrashTTL = 0
+	} else if cfg.TrashTTL == 0 {
 		cfg.TrashTTL = 30 * 24 * time.Hour
 	}
 	t0 := time.Now()
@@ -203,6 +205,9 @@ func (s *Store) RunMaintenance(ctx context.Context, cfg MaintenanceConfig) (*Mai
 	}
 
 	step("trash_purge", func() (string, error) {
+		if cfg.TrashTTL == 0 {
+			return "disabled (TrashTTL < 0)", nil
+		}
 		cutoff := start.Add(-cfg.TrashTTL).UnixNano()
 		tx, err := s.writerDB.BeginTx(ctx, nil)
 		if err != nil {

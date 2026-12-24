@@ -22,6 +22,9 @@ func (e *Engine) ExtractPDF(ctx context.Context, data []byte) (Result, error) {
 	var ocrParts []string
 	engineUsed := ""
 	imgs := extractPDFImages(data)
+	if len(imgs) >= 6 {
+		imgs = imgs[:6]
+	}
 	for i, img := range imgs {
 		if i >= 6 {
 			break
@@ -66,10 +69,20 @@ func (e *Engine) ExtractPDF(ctx context.Context, data []byte) (Result, error) {
 	return Result{Text: text, Engine: engine}, nil
 }
 
+const (
+	maxPDFTextStreams   = 256
+	maxPDFTextOut       = 2 << 20
+	maxPDFStreamPayload = 256 << 10
+)
+
 func extractPDFTextLayer(data []byte) string {
 	var out strings.Builder
 	pos := 0
+	streams := 0
 	for {
+		if out.Len() > maxPDFTextOut || streams >= maxPDFTextStreams {
+			break
+		}
 		idx := bytes.Index(data[pos:], []byte("stream"))
 		if idx < 0 {
 			break
@@ -91,17 +104,21 @@ func extractPDFTextLayer(data []byte) string {
 		payload = bytes.TrimSuffix(payload, []byte("\r\n"))
 		payload = bytes.TrimSuffix(payload, []byte("\n"))
 		pos = startStream + endRel + len("endstream")
+		streams++
+		flate := bytes.Contains(dict, []byte("/FlateDecode")) || (len(payload) > 2 && payload[0] == 0x78)
 		decoded := payload
-		if bytes.Contains(dict, []byte("/FlateDecode")) || (len(payload) > 2 && payload[0] == 0x78) {
+		plain := !flate
+		if flate && len(payload) <= maxPDFStreamPayload {
 			if zr, err := zlib.NewReader(bytes.NewReader(payload)); err == nil {
 				if b, err := io.ReadAll(io.LimitReader(zr, 4<<20)); err == nil {
 					decoded = b
+					plain = true
 				}
 				_ = zr.Close()
 			}
 		}
-		if bytes.Contains(decoded, []byte("BT")) || bytes.Contains(decoded, []byte("Tj")) || bytes.Contains(decoded, []byte("TJ")) {
-			if txt := strings.TrimSpace(extractPDFStrings(decoded)); txt != "" {
+		if plain && (bytes.Contains(decoded, []byte("BT")) || bytes.Contains(decoded, []byte("Tj")) || bytes.Contains(decoded, []byte("TJ"))) {
+			if txt := strings.TrimSpace(extractPDFStrings(decoded)); txt != "" && out.Len() <= maxPDFTextOut {
 				if out.Len() > 0 {
 					out.WriteByte('\n')
 				}

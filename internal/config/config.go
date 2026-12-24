@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -41,6 +42,7 @@ type Config struct {
 	OCRModel         string
 	OCRLang          string
 	Repo             string
+	TrashTTL         time.Duration
 	Debug            bool
 }
 
@@ -75,6 +77,13 @@ func FromEnv() (*Config, error) {
 		OCRLang:          os.Getenv("MINDSTORE_OCR_LANG"),
 		Repo:             os.Getenv("MINDSTORE_REPO"),
 		Debug:            os.Getenv("DEBUG") == "true" || os.Getenv("DEBUG") == "1",
+	}
+	if raw := strings.TrimSpace(os.Getenv("MINDSTORE_TRASH_TTL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid MINDSTORE_TRASH_TTL %q: %w", raw, err)
+		}
+		c.TrashTTL = d
 	}
 	if host, _, err := net.SplitHostPort(c.BindAddr); err != nil || host == "" {
 		return nil, fmt.Errorf("invalid BIND_ADDR %q", c.BindAddr)

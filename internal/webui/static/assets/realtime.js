@@ -9,6 +9,8 @@ export function connectRealtime({ space, since = 0, onEvent, onStatus }) {
   let closed = false;
   let isLeader = false;
   let es = null;
+  let retryTimer = null;
+  let retryDelay = 1000;
   let bc = null;
   let releaseLock = null;
   let lastSeq = Number(since) || 0;
@@ -40,8 +42,15 @@ export function connectRealtime({ space, since = 0, onEvent, onStatus }) {
     setStatus('connecting');
     const url = `/api/v1/s/${space}/events?since=${encodeURIComponent(lastSeq)}`;
     es = new EventSource(url);
-    es.onopen = () => setStatus('open');
-    es.onerror = () => setStatus('offline');
+    es.onopen = () => { retryDelay = 1000; setStatus('open'); };
+    es.onerror = () => {
+      setStatus('offline');
+      if (es) { es.close(); es = null; }
+      if (!retryTimer && !closed) {
+        retryTimer = setTimeout(() => { retryTimer = null; openES(); }, retryDelay);
+        retryDelay = Math.min(retryDelay * 2, 30000);
+      }
+    };
     for (const type of EVENT_TYPES) {
       es.addEventListener(type, (e) => {
         let ev;
@@ -135,6 +144,7 @@ export function connectRealtime({ space, since = 0, onEvent, onStatus }) {
     close() {
       if (closed) return;
       closed = true;
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
       clearInterval(statusTimer);
       if (es) { es.close(); es = null; }
       if (releaseLock) { try { releaseLock(); } catch { /* ignore */ } releaseLock = null; }

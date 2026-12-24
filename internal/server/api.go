@@ -102,6 +102,13 @@ func (s *Server) handleRenameSpace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	space, err := uuid.Parse(r.PathValue("space"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid space id")
+		return
+	}
+	hub := s.hubs.Hub(space)
+	seq := hub.Seq()
 	space, img, ok := s.spaceImage(w, r)
 	if !ok {
 		return
@@ -112,8 +119,6 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := s.session(r)
-	hub := s.hubs.Hub(space)
-	seq := hub.Seq()
 	authInfo := s.auth.Me(sess)
 	meta := map[string]any{
 		"type":         "meta",
@@ -1306,7 +1311,8 @@ func (s *Server) handleNodeFaviconUpload(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleNodeFaviconFetch(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireWrite(w, r); !ok {
+	sess, ok := s.requireWrite(w, r)
+	if !ok {
 		return
 	}
 	space, img, ok := s.spaceImage(w, r)
@@ -1329,6 +1335,10 @@ func (s *Server) handleNodeFaviconFetch(w http.ResponseWriter, r *http.Request) 
 	}
 	if s.enrich == nil {
 		writeErr(w, http.StatusServiceUnavailable, "enrichment unavailable")
+		return
+	}
+	if !s.allowBucket(&s.favFetch, sess.Email+"/"+id.String(), 3, 0.2) {
+		writeErr(w, http.StatusTooManyRequests, "favicon fetch rate limit")
 		return
 	}
 	updated, err := s.enrich.EnrichBookmark(r.Context(), space, id)
@@ -1370,18 +1380,25 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) allowPresence(email string) bool {
+	return s.allowBucket(&s.pres, email, 10, 20)
+}
+
+func (s *Server) allowBucket(m *map[string]*rateBucket, key string, burst, refillPerSec float64) bool {
 	now := time.Now()
 	s.presMu.Lock()
 	defer s.presMu.Unlock()
-	b := s.pres[email]
+	if *m == nil {
+		*m = map[string]*rateBucket{}
+	}
+	b := (*m)[key]
 	if b == nil {
-		b = &rateBucket{tokens: 10, last: now}
-		s.pres[email] = b
+		b = &rateBucket{tokens: burst, last: now}
+		(*m)[key] = b
 	}
 	elapsed := now.Sub(b.last).Seconds()
-	b.tokens += elapsed * 20
-	if b.tokens > 10 {
-		b.tokens = 10
+	b.tokens += elapsed * refillPerSec
+	if b.tokens > burst {
+		b.tokens = burst
 	}
 	b.last = now
 	if b.tokens < 1 {
@@ -1522,6 +1539,7 @@ func (s *Server) handleAdminMaintenance(w http.ResponseWriter, r *http.Request) 
 	rep, err := s.st.RunMaintenance(ctx, store.MaintenanceConfig{
 		BackupDir: s.cfg.DBBackupDir,
 		FileStore: s.fs,
+		TrashTTL:  s.cfg.TrashTTL,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

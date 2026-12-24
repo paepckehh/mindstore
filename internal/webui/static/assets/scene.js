@@ -459,6 +459,12 @@ export class Scene {
     for (const [id, el] of this.cards) {
       if (!chosenIds.has(id)) {
         el.remove();
+        const pop = this.pops.get(id);
+        if (pop) {
+          pop.snap(1);
+          this.engine.springs.delete(pop);
+          this.pops.delete(id);
+        }
         this.cards.delete(id);
       }
     }
@@ -659,6 +665,38 @@ export class Scene {
         moved: false,
         pointerId: e.pointerId,
       };
+      const dn = this.state.nodes.get(card.dataset.id);
+      if (dn) {
+        const sibs = dn.parent_id && dn.parent_id !== ZERO_UUID ? this.app.getChildren(dn.parent_id) : this.state.roots;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, have = false;
+        for (const sib of sibs) {
+          const lp = this.layout.get(sib.id);
+          if (!lp) continue;
+          have = true;
+          minX = Math.min(minX, lp.x); maxX = Math.max(maxX, lp.x);
+          minY = Math.min(minY, lp.y); maxY = Math.max(maxY, lp.y);
+        }
+        if (have) {
+          drag.axis = (maxX - minX) > 1 ? 'x' : 'y';
+          if (drag.axis === 'x') {
+            const a = this.layout.get(sibs[0].id), b = this.layout.get(sibs[sibs.length - 1].id);
+            if (a && b) {
+              const midX = (a.x + b.x) / 2;
+              const p1 = this.worldToScreen(a.x, a.y), p2 = this.worldToScreen(b.x, b.y);
+              drag.gsx = p1.x + (p2.x - p1.x) * ((midX - a.x) / (b.x - a.x || 1));
+              drag.gsy = p1.y;
+            }
+          } else {
+            const a = this.layout.get(sibs[0].id), b = this.layout.get(sibs[sibs.length - 1].id);
+            if (a && b) {
+              const midY = (a.y + b.y) / 2;
+              const p1 = this.worldToScreen(a.x, a.y), p2 = this.worldToScreen(b.x, b.y);
+              drag.gsy = p1.y + (p2.y - p1.y) * ((midY - a.y) / (b.y - a.y || 1));
+              drag.gsx = p1.x;
+            }
+          }
+        }
+      }
       return;
     }
     try { this.container.setPointerCapture(e.pointerId); } catch { /* ignore */ }
@@ -775,8 +813,13 @@ export class Scene {
           const tnode = this.state.nodes.get(tid);
           if (tnode && tnode.parent_id === node.parent_id) {
             const tp = this.layout.get(tid);
-            const sp = tp ? this.worldToScreen(tp.x, tp.y) : { x: e.clientX, y: e.clientY };
-            const before = e.clientX < sp.x || e.clientY < sp.y;
+            let before;
+            if (drag.gsx != null && drag.gsy != null) {
+              before = drag.axis === 'y' ? e.clientY < drag.gsy : e.clientX < drag.gsx;
+            } else {
+              const sp2 = tp ? this.worldToScreen(tp.x, tp.y) : { x: e.clientX, y: e.clientY };
+              before = e.clientX < sp2.x || e.clientY < sp2.y;
+            }
             this.app.moveNode(drag.id, tnode.parent_id, before ? tnode.pos : tnode.pos + 1);
           } else {
             this.app.moveNode(drag.id, tid, 0);
