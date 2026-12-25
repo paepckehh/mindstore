@@ -95,6 +95,13 @@ MINDSTORE_LOGIN_LINE1='Willkommen im Mindstore.' \
 ./mindstore
 ```
 
+Generic NixOS integration (standard NixOS, no local infra helpers):
+
+- `nixos/module.nix` exposes `services.mindstore.*`, builds `nixos/package.nix` by default and runs a hardened `DynamicUser` systemd service with state under `/var/lib/mindstore`.
+- `nixos/example.nix` is a complete plain-NixOS configuration with a Caddy reverse proxy and secrets in `/run/secrets/mindstore.env`.
+- Secrets (`OIDC_CLIENT_SECRET`, `OPENAPI_AGENT_TOKEN`, `OPENAI_OCR_TOKEN`, optional `MINDSTORE_SESSION_KEY`) stay out of the Nix store; the OIDC redirect URL defaults to `<publicUrl>/api/auth/callback`. Override `services.mindstore.package` to use a prebuilt binary instead.
+- `mindstore.nix` remains the local `/etc/nixos` infra example and depends on local `infra`/`lib` helpers.
+
 <details>
 <summary><strong>⚙️ All environment variables (UPPERCASE only, no config files, no secrets in git)</strong></summary>
 

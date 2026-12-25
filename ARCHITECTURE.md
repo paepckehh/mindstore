@@ -825,8 +825,8 @@ Implemented under `/api/v1` (`internal/server`):
   losing work; logout drops presence and write rights while reading continues.
 - **Config**: canonical names in 2.3; provider label from `OIDC_PROVIDER_NAME`
   (default Authelia), never hardcoded; all configured brand lines/logo (including
-  dark variant) rendered. `Makefile` and prod `mindstore.nix` must use the same names
-  and `/api/auth/callback` redirect URL.
+  dark variant) rendered. `Makefile` and the NixOS service modules (`mindstore.nix`,
+  `nixos/module.nix`) must use the same names and `/api/auth/callback` redirect URL.
 
 ## 6. AI agent integration [set]
 
