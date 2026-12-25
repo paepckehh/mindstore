@@ -60,11 +60,25 @@ func decodeIndexText(raw []byte) string {
 }
 
 // IndexText returns the decompressed supplemental index text of a node.
-func (n *Node) IndexText() string {
-	if n == nil {
+func (s *Store) IndexText(n *Node) string {
+	if n == nil || !n.HasIndex || s.idx == nil {
 		return ""
 	}
-	return decodeIndexText(n.Index)
+	raw, err := s.idx.Read(n.ID)
+	if err != nil {
+		return ""
+	}
+	return decodeIndexText(raw)
+}
+
+func (s *Store) writeIndexText(id uuid.UUID, text string) error {
+	if s.idx == nil {
+		return nil
+	}
+	if text == "" {
+		return s.idx.Delete(id)
+	}
+	return s.idx.Put(id, encodeIndexText(text))
 }
 
 func sanitizeIndexText(v string) string {

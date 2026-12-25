@@ -2,6 +2,7 @@
 /mindstore.db*
 /backup/
 /store/
+/idx/
 *.tmp
 .crush/
 /session.key

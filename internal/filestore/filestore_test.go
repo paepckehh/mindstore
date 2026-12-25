@@ -3,6 +3,7 @@ package filestore
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -20,8 +21,9 @@ func TestPutDedupeAndVerify(t *testing.T) {
 	if got := SumBytes([]byte("hello mindstore")); got != sum {
 		t.Fatalf("digest mismatch")
 	}
-	if p := fs.Path(sum); len(p) == 0 {
-		t.Fatal("empty path")
+	h := sum.Hex()
+	if p := fs.Path(sum); p != filepath.Join(fs.Root(), h[:2], h) {
+		t.Fatalf("unexpected sharded path %q", p)
 	}
 	sum2, _, err := fs.Put(bytes.NewReader([]byte("hello mindstore")))
 	if err != nil || sum2 != sum {

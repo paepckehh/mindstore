@@ -14,6 +14,8 @@ import (
 
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
+
+	"paepcke.de/mindstore/internal/idxstore"
 )
 
 //go:embed schema.sql
@@ -46,6 +48,13 @@ var migrations = []migration{
 		_, err := tx.Exec(`ALTER TABLE blobs ADD COLUMN encoding TEXT NOT NULL DEFAULT ''`)
 		return err
 	}},
+	{version: 4, apply: func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`ALTER TABLE nodes DROP COLUMN index_text`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`ALTER TABLE nodes ADD COLUMN has_index_text INTEGER NOT NULL DEFAULT 0 CHECK (has_index_text IN (0, 1))`)
+		return err
+	}},
 }
 
 type spaceSlot struct {
@@ -54,6 +63,7 @@ type spaceSlot struct {
 
 type Store struct {
 	path     string
+	idx      *idxstore.Store
 	writerDB *sql.DB
 	readerDB *sql.DB
 	writer   *Writer
@@ -69,7 +79,7 @@ type Store struct {
 	maint maintState
 }
 
-func Open(path string) (*Store, error) {
+func Open(path string, idxRoot ...string) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("database path is empty")
 	}
@@ -94,8 +104,22 @@ func Open(path string) (*Store, error) {
 		_ = readerDB.Close()
 		return nil, fmt.Errorf("open reader: %w", err)
 	}
+	root := ""
+	if len(idxRoot) > 0 {
+		root = idxRoot[0]
+	}
+	if root == "" {
+		root = filepath.Join(filepath.Dir(path), "idx")
+	}
+	idxs, err := idxstore.New(root)
+	if err != nil {
+		_ = writerDB.Close()
+		_ = readerDB.Close()
+		return nil, fmt.Errorf("open idx store: %w", err)
+	}
 	st := &Store{
 		path:     path,
+		idx:      idxs,
 		writerDB: writerDB,
 		readerDB: readerDB,
 		slots:    map[uuid.UUID]*spaceSlot{},
@@ -342,6 +366,13 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) Path() string { return s.path }
+
+func (s *Store) IdxRoot() string {
+	if s.idx == nil {
+		return ""
+	}
+	return s.idx.Root()
+}
 
 func (s *Store) ListSpaces(ctx context.Context) ([]*Space, error) {
 	rows, err := s.readerDB.QueryContext(ctx, `SELECT id, name, created_at, created_by FROM spaces ORDER BY created_at ASC, id ASC`)

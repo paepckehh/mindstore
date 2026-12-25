@@ -27,7 +27,7 @@ type trashNode struct {
 	Title      string    `json:"title"`
 	Subtitle   string    `json:"subtitle"`
 	Content    Sum       `json:"content_hash"`
-	Index      []byte    `json:"index_text,omitempty"`
+	HasIndex   bool      `json:"has_index,omitempty"`
 	Bookmark   *Bookmark `json:"bookmark,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
@@ -152,15 +152,15 @@ func getBookmarkTx(tx *sql.Tx, nodeID uuid.UUID) (*Bookmark, error) {
 }
 
 func loadNodeTx(tx *sql.Tx, space, id uuid.UUID) (*Node, error) {
-	var idB, spaceB, parentB, contentB, indexB []byte
-	var pos, depth, childCount, kind int
+	var idB, spaceB, parentB, contentB []byte
+	var pos, depth, childCount, kind, hasIndex int
 	var title, subtitle, createdBy, updatedBy string
 	var createdAt, updatedAt int64
 	err := tx.QueryRow(`SELECT id, space_id, parent_id, pos, depth, child_count, kind, title, subtitle,
-		content_hash, index_text, created_at, created_by, updated_at, updated_by
+		content_hash, has_index_text, created_at, created_by, updated_at, updated_by
 		FROM nodes WHERE id = ? AND space_id = ?`, id[:], space[:]).Scan(
 		&idB, &spaceB, &parentB, &pos, &depth, &childCount, &kind, &title, &subtitle,
-		&contentB, &indexB, &createdAt, &createdBy, &updatedAt, &updatedBy)
+		&contentB, &hasIndex, &createdAt, &createdBy, &updatedAt, &updatedBy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -177,7 +177,7 @@ func loadNodeTx(tx *sql.Tx, space, id uuid.UUID) (*Node, error) {
 	n := &Node{
 		ID: id, Space: space, Parent: parent, Pos: uint16(pos), Depth: uint16(depth),
 		ChildCount: uint16(childCount), Kind: Kind(kind), Title: title, Subtitle: subtitle,
-		Content: sumFromBytes(contentB), Index: append([]byte(nil), indexB...),
+		Content: sumFromBytes(contentB), HasIndex: hasIndex != 0,
 		CreatedAt: time.Unix(0, createdAt).UTC(), CreatedBy: createdBy,
 		UpdatedAt: time.Unix(0, updatedAt).UTC(), UpdatedBy: updatedBy,
 	}
@@ -190,10 +190,14 @@ func loadNodeTx(tx *sql.Tx, space, id uuid.UUID) (*Node, error) {
 }
 
 func insertNodeTx(tx *sql.Tx, n *Node) error {
+	hasIndex := 0
+	if n.HasIndex {
+		hasIndex = 1
+	}
 	_, err := tx.Exec(`INSERT INTO nodes(id, space_id, parent_id, pos, depth, child_count, kind, title, subtitle,
-		content_hash, index_text, created_at, created_by, updated_at, updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		content_hash, has_index_text, created_at, created_by, updated_at, updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		n.ID[:], n.Space[:], uuidPtrArg(n.Parent), n.Pos, n.Depth, n.ChildCount, uint8(n.Kind), n.Title, n.Subtitle,
-		sumBytes(n.Content), n.Index, n.CreatedAt.UnixNano(), n.CreatedBy, n.UpdatedAt.UnixNano(), n.UpdatedBy)
+		sumBytes(n.Content), hasIndex, n.CreatedAt.UnixNano(), n.CreatedBy, n.UpdatedAt.UnixNano(), n.UpdatedBy)
 	return err
 }
 
@@ -410,7 +414,7 @@ func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	n := &Node{
 		ID: id, Space: op.Space, Parent: op.Parent, Pos: uint16(pos), Depth: uint16(depth),
 		Kind: op.Kind, Title: op.Title, Subtitle: op.Subtitle, Content: op.Content,
-		Index:     encodeIndexText(op.IndexText),
+		HasIndex:  op.IndexText != "",
 		CreatedAt: now, UpdatedAt: now, CreatedBy: op.Actor, UpdatedBy: op.Actor,
 	}
 	nowN := now.UnixNano()
@@ -487,7 +491,7 @@ func opUpdateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		subtitle = op.Subtitle
 	}
 	content := old.Content
-	index := old.Index
+	hasIndex := old.HasIndex
 	nowN := now.UnixNano()
 	if op.SetContent && op.Content != old.Content && !op.Content.IsZero() {
 		if err := addBlobRef(tx, op.Content, op.ContentSize, op.ContentMediaType, op.ContentEncoding, nowN); err != nil {
@@ -503,10 +507,14 @@ func opUpdateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		content = op.Content
 	}
 	if op.SetIndex {
-		index = encodeIndexText(op.IndexText)
+		hasIndex = op.IndexText != ""
 	}
-	if _, err := tx.Exec(`UPDATE nodes SET title = ?, subtitle = ?, content_hash = ?, index_text = ?, updated_at = ?, updated_by = ? WHERE id = ?`,
-		title, subtitle, sumBytes(content), index, nowN, op.Actor, old.ID[:]); err != nil {
+	hasIndexInt := 0
+	if hasIndex {
+		hasIndexInt = 1
+	}
+	if _, err := tx.Exec(`UPDATE nodes SET title = ?, subtitle = ?, content_hash = ?, has_index_text = ?, updated_at = ?, updated_by = ? WHERE id = ?`,
+		title, subtitle, sumBytes(content), hasIndexInt, nowN, op.Actor, old.ID[:]); err != nil {
 		return nil, err
 	}
 	if op.SetContent && op.Content != old.Content {
@@ -791,7 +799,7 @@ func opDeleteNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		SELECT id FROM nodes WHERE id = ?
 		UNION ALL
 		SELECT n.id FROM nodes n JOIN sub s ON n.parent_id = s.id
-	) SELECT id, parent_id, pos, depth, child_count, kind, title, subtitle, content_hash, index_text,
+	) SELECT id, parent_id, pos, depth, child_count, kind, title, subtitle, content_hash, has_index_text,
 		created_at, created_by, updated_at, updated_by
 		FROM nodes WHERE id IN (SELECT id FROM sub) ORDER BY depth ASC, pos ASC`, node.ID[:])
 	if err != nil {
@@ -799,11 +807,11 @@ func opDeleteNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	}
 	var nodes []trashNode
 	for rows.Next() {
-		var idB, parentB, contentB, indexB []byte
-		var pos, depth, cc, kind int
+		var idB, parentB, contentB []byte
+		var pos, depth, cc, kind, hasIndex int
 		var title, subtitle, createdBy, updatedBy string
 		var createdAt, updatedAt int64
-		if err := rows.Scan(&idB, &parentB, &pos, &depth, &cc, &kind, &title, &subtitle, &contentB, &indexB,
+		if err := rows.Scan(&idB, &parentB, &pos, &depth, &cc, &kind, &title, &subtitle, &contentB, &hasIndex,
 			&createdAt, &createdBy, &updatedAt, &updatedBy); err != nil {
 			rows.Close()
 			return nil, err
@@ -820,7 +828,7 @@ func opDeleteNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		tn := trashNode{
 			ID: id, Parent: parent, Pos: uint16(pos), Depth: uint16(depth), ChildCount: uint16(cc),
 			Kind: Kind(kind), Title: title, Subtitle: subtitle, Content: sumFromBytes(contentB),
-			Index:     append([]byte(nil), indexB...),
+			HasIndex:  hasIndex != 0,
 			CreatedAt: time.Unix(0, createdAt).UTC(), CreatedBy: createdBy,
 			UpdatedAt: time.Unix(0, updatedAt).UTC(), UpdatedBy: updatedBy,
 		}
@@ -1007,7 +1015,7 @@ func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		n := &Node{
 			ID: tn.ID, Space: op.Space, Parent: parent, Pos: nodePos, Depth: uint16(depth),
 			ChildCount: tn.ChildCount, Kind: tn.Kind, Title: tn.Title, Subtitle: tn.Subtitle,
-			Content: tn.Content, Index: tn.Index, CreatedAt: tn.CreatedAt, UpdatedAt: tn.UpdatedAt,
+			Content: tn.Content, HasIndex: tn.HasIndex, CreatedAt: tn.CreatedAt, UpdatedAt: tn.UpdatedAt,
 			CreatedBy: tn.CreatedBy, UpdatedBy: tn.UpdatedBy,
 		}
 		if err := insertNodeTx(tx, n); err != nil {

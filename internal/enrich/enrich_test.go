@@ -112,7 +112,7 @@ func TestEnrichBookmarkStoresFaviconAndIndex(t *testing.T) {
 	if updated.Bookmark.Favicon.IsZero() || !fs.Exists(updated.Bookmark.Favicon) {
 		t.Fatal("favicon not stored")
 	}
-	if idx := updated.IndexText(); !strings.Contains(idx, "Werkstatt") || !strings.Contains(idx, "Handbuch") || !strings.Contains(idx, "Wichtige Begriffe") || !strings.Contains(idx, "Erste Schritte") || !strings.Contains(idx, "anleitung") {
+	if idx := st.IndexText(updated); !strings.Contains(idx, "Werkstatt") || !strings.Contains(idx, "Handbuch") || !strings.Contains(idx, "Wichtige Begriffe") || !strings.Contains(idx, "Erste Schritte") || !strings.Contains(idx, "anleitung") {
 		t.Fatalf("missing site metadata in index: %q", idx)
 	}
 	if _, media, err := st.BlobMeta(ctx, updated.Bookmark.Favicon); err != nil || media != "image/png" {

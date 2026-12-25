@@ -80,6 +80,7 @@ BIND_ADDR=0.0.0.0:7230 \
 MINDSTORE_DB_DIR=/var/lib/mindstore/db \
 MINDSTORE_DB_BACKUP_DIR=/var/lib/mindstore/backup \
 MINDSTORE_STORE_DIR=/var/lib/mindstore/store \
+MINDSTORE_IDX_DIR=/var/lib/mindstore/idx \
 OIDC_ISSUER=https://sso.example.com \
 OIDC_CLIENT_ID=mindstore \
 OIDC_CLIENT_SECRET=… \
@@ -103,6 +104,7 @@ MINDSTORE_LOGIN_LINE1='Willkommen im Mindstore.' \
 | `MINDSTORE_DB_DIR` | `.` | Database directory (`mindstore.db`) and default key/storage base |
 | `MINDSTORE_DB_BACKUP_DIR` | `<DB_DIR>/backup` | Daily zstd database snapshots |
 | `MINDSTORE_STORE_DIR` | `<DB_DIR>/store` | Content-addressed BLAKE3-512 file store |
+| `MINDSTORE_IDX_DIR` | `<DB_DIR>/idx` | Per-node search index text files (two-hex UUID shards) |
 | `MINDSTORE_SESSION_KEY` | derived or persisted `session.key` | HMAC-SHA256 session cookie key (≥32 chars) |
 | `MINDSTORE_REPO` | – | Shown in config metadata for deployments |
 | `MINDSTORE_TRASH_TTL` | `720h` (30d) | Trash auto-purge age; a negative value disables automatic purging |
@@ -142,7 +144,7 @@ MINDSTORE_LOGIN_LINE1='Willkommen im Mindstore.' \
 <tr><td>📝 <b>Content stage</b></td><td>Markdown editor with live preview and an allowlist sanitizer (raw HTML escaped, dangerous URLs dropped), debounced saves + local draft recovery, sandboxed PDF viewer, office/file downloads, bookmark URL editing, inspector with metadata and deep-link copy.</td></tr>
 <tr><td>🗑️ <b>Recoverable trash &amp; undo</b></td><td>Delete moves the whole subtree snapshot (zstd JSON) to <code>trash</code>; blob refcounts stay reserved. Restore validates capacity/depth (with „In Wurzel“ fallback), purge releases refs after 30 days or manually. Undo toasts cover create, rename, move, delete and content.</td></tr>
 <tr><td>🗄️ <b>SQLite WAL + RAM image + group commit</b></td><td>All writes go through one bounded queue and group-commit transaction; reads never touch SQLite — they resolve pointers in a per-space RAM image swapped only after <code>COMMIT</code>. Limits are enforced by schema <code>CHECK</code> constraints, not drift-prone counters.</td></tr>
-<tr><td>🔎 <b>FTS5 Volltextindex</b></td><td>A maintained SQLite FTS5 service indexes title, subtitle, Markdown body, bookmark URLs and a zstd-compressed <code>index_text</code> field across all node kinds; prefix-aware searches, bm25 ranking, safe highlighting, live palette results and a dedicated find bar (F3) step through all matches and fly the camera.</td></tr>
+<tr><td>🔎 <b>FTS5 Volltextindex</b></td><td>A maintained SQLite FTS5 service indexes title, subtitle, Markdown body, bookmark URLs and the per-node zstd-compressed <code>idx/&lt;hex&gt;/&lt;uuid&gt;.idx</code> file (referenced by a boolean DB flag) across all node kinds; prefix-aware searches, bm25 ranking, safe highlighting, live palette results and a dedicated find bar (F3) step through all matches and fly the camera.</td></tr>
 <tr><td>🖼️ <b>Check-in, OCR &amp; Crawler</b></td><td>PDFs are sanitized (JavaScript, actions, forms, attachments, metadata removed) and optimized with pure-Go pdfcpu; bitmaps recompress to sane JPEG/PNG; Markdown uses zstd at rest. OCR prefers LLM (<code>OPENAI_OCR_*</code>), then tesseract, then a native Go template fallback; PDF/office text is extracted. Bookmarks fetch SVG-first favicons, <code>llms.txt</code>, sitemap and depth-1 index pages into the index field. Progress streams step-by-step with checkmarks and reasons.</td></tr>
 <tr><td>🎨 <b>Offline typography &amp; theming</b></td><td>Embedded 88 KB Open Sans WOFF2 regular/semibold, native system/dark/light color scheme with persisted HUD toggle and token-based surfaces — zero external fonts or CDNs.</td></tr>
 <tr><td>🧬 <b>Content-addressed files</b></td><td>BLAKE3-512 digest, two-hex shard layout, stream-to-<code>tmp/</code> + fsync + atomic rename, deduplication by digest. Files are never modified in place and never auto-deleted; scrub only reports damaged/missing/orphans.</td></tr>
@@ -174,6 +176,7 @@ graph LR
 cmd/mindstore/       entry point: env config → store → auth → hubs → HTTP → graceful shutdown
 internal/store/      CGO-free SQLite WAL, migrations, RAM images, write queue, ops, trash, maintenance
 internal/filestore/  BLAKE3-512 content-addressed object store + scrub
+internal/idxstore/   per-node UUID-named search index text files (two-hex shards)
 internal/search/     FTS5 index rebuild/listener service + deterministic freshness
 internal/ocr/        LLM/tesseract/native OCR, PDF text+image, office extraction
 internal/checkin/    PDF sanitize/optimize, image/text recompression, step progress
@@ -273,7 +276,7 @@ make test-race   # whole suite under the race detector
 
 Coverage includes: schema/migrations, RAM image coherence, group commit + failed-batch replay,
 255/255/255 limits, move/reorder/cycle/depth, trash/restore/purge refcounts, extension/maintenance
-backup+rotation+scrub, filestore dedupe/corruption, SSE ring/gap/eviction/presence replay, OIDC
+backup+rotation+scrub, filestore dedupe/corruption, idx store sharding/roundtrip, SSE ring/gap/eviction/presence replay, OIDC
 mock IdP end-to-end, signed cookie tamper/expiry/revocation, full HTTP API lifecycle (CSRF, 401/403,
 snapshot NDJSON/JSON negotiation, uploads, search, trash), agent streaming with validated citations,
 and embedded WebUI asset budgets + Markdown sanitizer via Node.

@@ -530,21 +530,45 @@ func TestIndexTextRoundtripAndMigrationSchema(t *testing.T) {
 	ctx := context.Background()
 	text := strings.Repeat("Suchbegriff Schlüsselwort ", 5000)
 	n := mustCreate(t, st, ctx, &Op{Title: "Index", Kind: KindPlain, IndexText: text})
-	if got := n.IndexText(); got != text {
+	if !n.HasIndex {
+		t.Fatal("index flag not set")
+	}
+	if got := st.IndexText(n); got != text {
 		t.Fatalf("index text roundtrip mismatch: got %d bytes", len(got))
 	}
-	var raw []byte
-	if err := st.readerDB.QueryRow(`SELECT index_text FROM nodes WHERE id = ?`, n.ID[:]).Scan(&raw); err != nil {
+	var flag int
+	if err := st.readerDB.QueryRow(`SELECT has_index_text FROM nodes WHERE id = ?`, n.ID[:]).Scan(&flag); err != nil {
+		t.Fatal(err)
+	}
+	if flag != 1 {
+		t.Fatalf("has_index_text = %d", flag)
+	}
+	raw, err := st.idx.Read(n.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if len(raw) == 0 || len(raw) >= len(text)/10 {
-		t.Fatalf("index_text not compressed: %d bytes", len(raw))
+		t.Fatalf("idx file not compressed: %d bytes", len(raw))
+	}
+	name := n.ID.String()
+	wantPath := filepath.Join(dir, "idx", name[:2], name+".idx")
+	if st.idx.Path(n.ID) != wantPath {
+		t.Fatalf("idx path = %q want %q", st.idx.Path(n.ID), wantPath)
 	}
 	var ftsCount int
 	if err := st.readerDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name='node_fts'`).Scan(&ftsCount); err != nil || ftsCount != 1 {
 		t.Fatalf("fts table missing: %d %v", ftsCount, err)
 	}
 	_ = st.Close()
+	reopened, err := Open(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn, ok := reopened.Node(DefaultSpaceID, n.ID)
+	if !ok || !rn.HasIndex || reopened.IndexText(rn) != text {
+		t.Fatalf("index text not restored after reopen: ok=%v has=%v", ok, rn != nil && rn.HasIndex)
+	}
+	_ = reopened.Close()
 	// fresh vs upgraded schema must match
 	freshPath := filepath.Join(dir, "fresh.db")
 	fresh, err := Open(freshPath)
@@ -582,6 +606,52 @@ func TestIndexTextRoundtripAndMigrationSchema(t *testing.T) {
 		if a[i] != b[i] {
 			t.Fatalf("schema mismatch at %d: %q != %q", i, a[i], b[i])
 		}
+	}
+}
+
+func TestIndexTextUpdateClearAndTrashRestore(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	n := mustCreate(t, st, ctx, &Op{Title: "Index", Kind: KindPlain, IndexText: "alter begriff"})
+	if n.HasIndex == false || st.IndexText(n) != "alter begriff" {
+		t.Fatalf("initial index missing")
+	}
+	upd := &Op{Type: OpUpdateNode, Space: DefaultSpaceID, NodeID: n.ID, Actor: "alice@example.com",
+		SetIndex: true, IndexText: "neuer begriff"}
+	if err := st.Do(ctx, upd); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.IndexText(upd.ResultNode); got != "neuer begriff" {
+		t.Fatalf("updated index = %q", got)
+	}
+	clear := &Op{Type: OpUpdateNode, Space: DefaultSpaceID, NodeID: n.ID, Actor: "alice@example.com",
+		SetIndex: true, IndexText: ""}
+	if err := st.Do(ctx, clear); err != nil {
+		t.Fatal(err)
+	}
+	if clear.ResultNode.HasIndex || st.IndexText(clear.ResultNode) != "" || st.idx.Exists(n.ID) {
+		t.Fatalf("index not cleared: has=%v exists=%v", clear.ResultNode.HasIndex, st.idx.Exists(n.ID))
+	}
+	rest := mustCreate(t, st, ctx, &Op{Title: "Keep", Kind: KindPlain, IndexText: "bleibt erhalten"})
+	del := &Op{Type: OpDeleteNode, Space: DefaultSpaceID, NodeID: rest.ID, Actor: "alice@example.com"}
+	if err := st.Do(ctx, del); err != nil {
+		t.Fatal(err)
+	}
+	if !st.idx.Exists(rest.ID) {
+		t.Fatal("trash delete removed idx file")
+	}
+	res := &Op{Type: OpRestoreTrash, Space: DefaultSpaceID, TrashID: del.ResultTrashID, Actor: "alice@example.com"}
+	if err := st.Do(ctx, res); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.IndexText(res.ResultNode); !res.ResultNode.HasIndex || got != "bleibt erhalten" {
+		t.Fatalf("restored index = %q has=%v", got, res.ResultNode.HasIndex)
 	}
 }
 

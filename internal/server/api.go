@@ -283,7 +283,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		} else if n.Bookmark != nil && strings.Contains(strings.ToLower(n.Bookmark.URL), q) {
 			match = "bookmark"
 			excerpt = n.Bookmark.URL
-		} else if idxText := n.IndexText(); idxText != "" {
+		} else if idxText := s.st.IndexText(n); idxText != "" {
 			if idx := strings.Index(strings.ToLower(idxText), q); idx >= 0 {
 				match = "index"
 				excerpt = excerptAround(idxText, idx, len(q))
@@ -1527,6 +1527,7 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		"uptime_seconds":   int(time.Since(s.started).Seconds()),
 		"db_path":          s.st.Path(),
 		"store_dir":        s.fs.Root(),
+		"idx_dir":          s.st.IdxRoot(),
 		"backup_dir":       s.cfg.DBBackupDir,
 		"spaces":           out,
 		"blobs":            len(blobs),

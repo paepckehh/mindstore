@@ -134,6 +134,18 @@ one kept. Files are never modified in place and never deleted automatically.
 The database stores only the checksum: `blobs` has one row per digest with a reference
 count, nodes reference the digest. One PDF attached to 50 nodes is stored once.
 
+Supplemental search text (OCR results, bookmark metadata/keywords, manual index terms)
+lives beside the file store in `idx/`, one zstd-compressed file per node:
+
+```
+idx/ab/ab123456-7890-4abc-8def-1234567890ab.idx   ← first 2 hex chars of node UUID = directory
+```
+
+The layout mirrors `store/` (same two-hex sharding); files are written through
+`idx/tmp/<uuid>` + fsync + atomic rename and keyed by node UUID instead of content
+digest. `nodes.has_index_text` is a boolean flag recording whether the node's idx file
+exists.
+
 ### 1.6 Schema [set]
 
 Base schema (`schema.sql`, idempotent `CREATE … IF NOT EXISTS`) plus versioned
@@ -175,7 +187,7 @@ CREATE TABLE nodes (
   title        TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 256),
   subtitle     TEXT NOT NULL DEFAULT '' CHECK (length(subtitle) <= 1024),
   content_hash BLOB REFERENCES blobs(hash),
-  index_text   BLOB,                  -- v2: zstd-compressed supplemental keywords/OCR/site metadata
+  has_index_text INTEGER NOT NULL DEFAULT 0 CHECK (has_index_text IN (0, 1)), -- v4: idx file exists
   created_at   INTEGER NOT NULL,
   created_by   TEXT NOT NULL,
   updated_at   INTEGER NOT NULL,
@@ -204,6 +216,10 @@ CREATE TABLE trash (                -- deleted subtree snapshot, see 1.9
 ) STRICT;
 CREATE INDEX trash_space ON trash(space_id, deleted_at);
 ```
+
+Migration v4 replaces the former `nodes.index_text` BLOB with the `has_index_text`
+flag; existing text is not migrated into idx files (no backward-compatible file
+migration, old databases start fresh).
 
 Go types (`internal/store`):
 
@@ -271,7 +287,7 @@ result and duration; a failed step is logged and the round continues.
 | 9 Scrub | file store integrity, below |
 | 10 Resume | release the write queue |
 
-Snapshots contain the database only; the file store is not backed up. Restoring:
+Snapshots contain the database only; the file store and idx store are not backed up. Restoring:
 stop the service, decompress a snapshot to the database path, delete stale
 `-wal`/`-shm` sidecars, start. Snapshots are written with mode 0600.
 
@@ -294,7 +310,7 @@ modified or deleted automatically.
 |---|---|
 | `modernc.org/sqlite` v1.64.0 | SQLite, no CGO |
 | `github.com/zeebo/blake3` v0.3.0 | content digests |
-| `github.com/klauspost/compress` v1.21.0 | zstd snapshots, trash, index_text and content compression |
+| `github.com/klauspost/compress` v1.21.0 | zstd snapshots, trash, idx text and content compression |
 | `github.com/google/uuid` | UUIDv4 |
 | `github.com/pdfcpu/pdfcpu` v0.16.4 | pure-Go PDF validation, sanitization and optimization |
 | `golang.org/x/net` v0.65.0 | HTML tokenizer for bookmark metadata/favicon discovery |
@@ -320,14 +336,15 @@ Delete is recoverable by default:
 
 ### 1.10 Full-text search index (FTS5) [set]
 
-- `nodes.index_text` is a zstd-compressed BLOB on every node kind (encoding level
-  adapts to size: BestCompression normally, UltraCompression above 256 KiB); it stores
-  supplemental searchable text: OCR results, bookmark metadata/keywords and manual
-  index terms. The API accepts `index_text` on create/patch; it is never serialized into
-  snapshots.
+- Supplemental search text is stored outside the database in zstd-compressed idx files
+  under `idx/` (encoding level adapts to size: BestCompression normally,
+  UltraCompression above 256 KiB): OCR results, bookmark metadata/keywords and manual
+  index terms. The API accepts `index_text` on create/patch; the store writes the file
+  after the commit and toggles `nodes.has_index_text`. Snapshots contain only the flag,
+  not the text.
 - `internal/search` maintains the `node_fts` FTS5 virtual table (`unicode61`,
   `remove_diacritics 2`) over title, subtitle, Markdown body, bookmark URL and
-  decompressed `index_text`. At startup it rebuilds the index from RAM images/file store and then
+  decompressed idx text. At startup it rebuilds the index from RAM images/file store/idx files and then
   follows committed store change listeners; updates/deletes are batched through the
   central write queue (`OpIndexNode`/`OpDeleteIndex`/`OpResetIndex`, which skip image
   reload and event publication). `WaitIdle` makes searches deterministic after writes.
@@ -361,7 +378,7 @@ Delete is recoverable by default:
   size caps, timeouts, no proxy), HTML metadata/heading/link extraction, SVG-preferred
   favicon fetch with active-SVG rejection and `/favicon.ico` fallback, `llms.txt`,
   `sitemap.xml` (including sitemap index depth 1) and depth-1 same-origin entry/index
-  pages. Results produce the favicon blob/media and aggregated zstd `index_text`.
+  pages. Results produce the favicon blob/media and an aggregated zstd idx file.
   Favicon endpoints: public `GET /nodes/{node}/favicon`, authenticated `POST` upload and
   `POST .../favicon/fetch`.
 

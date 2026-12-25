@@ -21,7 +21,7 @@ func TestDefaultsAndOverrides(t *testing.T) {
 	if c.BindAddr != "127.0.0.1:9999" || c.DBPath() != filepath.Join(dir, "mindstore.db") {
 		t.Fatalf("unexpected: %+v", c)
 	}
-	if c.StoreDir != filepath.Join(dir, "store") || c.DBBackupDir != filepath.Join(dir, "backup") {
+	if c.StoreDir != filepath.Join(dir, "store") || c.IdxDir != filepath.Join(dir, "idx") || c.DBBackupDir != filepath.Join(dir, "backup") {
 		t.Fatalf("unexpected dirs: %+v", c)
 	}
 	if c.OIDCConfigured() || c.AgentConfigured() {

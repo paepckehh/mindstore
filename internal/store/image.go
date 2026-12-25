@@ -52,17 +52,17 @@ func loadImage(ctx context.Context, db *sql.DB, space uuid.UUID) (*Image, error)
 		Bookmarks: bookmarks,
 	}
 	rows, err := db.QueryContext(ctx, `SELECT id, space_id, parent_id, pos, depth, child_count, kind, title, subtitle,
-		content_hash, index_text, created_at, created_by, updated_at, updated_by FROM nodes WHERE space_id = ? ORDER BY depth ASC, pos ASC`, space[:])
+		content_hash, has_index_text, created_at, created_by, updated_at, updated_by FROM nodes WHERE space_id = ? ORDER BY depth ASC, pos ASC`, space[:])
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
-		var idB, spaceB, parentB, contentB, indexB []byte
-		var pos, depth, childCount, kind int
+		var idB, spaceB, parentB, contentB []byte
+		var pos, depth, childCount, kind, hasIndex int
 		var title, subtitle, createdBy, updatedBy string
 		var createdAt, updatedAt int64
 		if err := rows.Scan(&idB, &spaceB, &parentB, &pos, &depth, &childCount, &kind, &title, &subtitle,
-			&contentB, &indexB, &createdAt, &createdBy, &updatedAt, &updatedBy); err != nil {
+			&contentB, &hasIndex, &createdAt, &createdBy, &updatedAt, &updatedBy); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -87,7 +87,7 @@ func loadImage(ctx context.Context, db *sql.DB, space uuid.UUID) (*Image, error)
 		n := &Node{
 			ID: id, Space: sp, Parent: parent, Pos: uint16(pos), Depth: uint16(depth),
 			ChildCount: uint16(childCount), Kind: Kind(kind), Title: title, Subtitle: subtitle,
-			Content: sumFromBytes(contentB), Index: append([]byte(nil), indexB...), Bookmark: bookmarks[id],
+			Content: sumFromBytes(contentB), HasIndex: hasIndex != 0, Bookmark: bookmarks[id],
 			CreatedAt: time.Unix(0, createdAt).UTC(), CreatedBy: createdBy,
 			UpdatedAt: time.Unix(0, updatedAt).UTC(), UpdatedBy: updatedBy,
 		}

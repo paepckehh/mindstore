@@ -40,7 +40,7 @@ func main() {
 		logger.Error("cannot create DB dir", "dir", cfg.DBDir, "error", err)
 		os.Exit(1)
 	}
-	st, err := store.Open(cfg.DBPath())
+	st, err := store.Open(cfg.DBPath(), cfg.IdxDir)
 	if err != nil {
 		logger.Error("cannot open database", "path", cfg.DBPath(), "error", err)
 		os.Exit(1)
@@ -105,6 +105,7 @@ func main() {
 		"listen", cfg.BindAddr,
 		"db", cfg.DBPath(),
 		"store", cfg.StoreDir,
+		"idx", cfg.IdxDir,
 		"auth_provider", cfg.OIDCProviderName,
 		"auth_configured", a.Configured(),
 		"agent_configured", ag != nil,

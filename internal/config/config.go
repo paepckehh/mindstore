@@ -19,6 +19,7 @@ type Config struct {
 	DBDir            string
 	DBBackupDir      string
 	StoreDir         string
+	IdxDir           string
 	BrandName        string
 	BrandCompanyName string
 	BrandLogoURL     string
@@ -54,6 +55,7 @@ func FromEnv() (*Config, error) {
 		DBDir:            dbDir,
 		DBBackupDir:      env("MINDSTORE_DB_BACKUP_DIR", filepath.Join(dbDir, "backup")),
 		StoreDir:         env("MINDSTORE_STORE_DIR", filepath.Join(dbDir, "store")),
+		IdxDir:           env("MINDSTORE_IDX_DIR", filepath.Join(dbDir, "idx")),
 		BrandName:        env("BRAND_NAME", "mindstore"),
 		BrandCompanyName: os.Getenv("BRAND_COMPANY_NAME"),
 		BrandLogoURL:     os.Getenv("BRAND_LOGO_URL"),

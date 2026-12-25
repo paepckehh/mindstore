@@ -50,6 +50,7 @@ lib.mkMerge [
       MINDSTORE_DB_DIR = "/var/lib/${infra.mindstore.hostname}/db";
       MINDSTORE_DB_BACKUP_DIR = "/var/lib/${infra.mindstore.hostname}/backup";
       MINDSTORE_STORE_DIR = "/var/lib/${infra.mindstore.hostname}/store";
+      MINDSTORE_IDX_DIR = "/var/lib/${infra.mindstore.hostname}/idx";
       MINDSTORE_REPO = "https://git.dbt.corp/crush/mindstore";
       MINDSTORE_LOGIN_LINE1 = "Der Mindstore Hive der Debitor-Inkasso GmbH.";
       MINDSTORE_LOGIN_LINE2 = "⛅ Eine Debitor interne DebiCloud App. ⛅";

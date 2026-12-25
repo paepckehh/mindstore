@@ -115,10 +115,13 @@ The design and its reasons are in `ARCHITECTURE.md` §2–§3; these rules hold 
 - File-store paths are derived from the content digest. Files are written
   through `tmp/` plus rename, never modified in place, never deleted automatically;
   the scrub reports, it does not repair.
-- Backups are database-only zstd snapshots; the file store is never part of a backup.
-- Supplemental search text lives zstd-compressed in `nodes.index_text`; Markdown text
-  content may be zstd-compressed via `blobs.encoding` and is decoded transparently on
-  reads. FTS5 is maintained only by `internal/search` through the write queue.
+- Backups are database-only zstd snapshots; neither the file store nor the idx store
+  is part of a backup.
+- Supplemental search text lives zstd-compressed in
+  `idx/<first 2 hex>/<node-uuid>.idx` files (same two-hex sharding as `store`); the
+  database stores only the `nodes.has_index_text` boolean flag. Markdown text content
+  may be zstd-compressed via `blobs.encoding` and is decoded transparently on reads.
+  FTS5 is maintained only by `internal/search` through the write queue.
 - Check-in processing (PDF sanitize/optimize, image recompression, OCR, bookmark crawler)
   is pure Go except optional tesseract; outbound bookmark fetches must stay SSRF-safe
   (resolved-IP allowlist, no proxy, redirect validation, size/time caps).

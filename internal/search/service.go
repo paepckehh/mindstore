@@ -175,7 +175,7 @@ func (s *Service) buildOp(ctx context.Context, t task) *store.Op {
 	} else if n.Bookmark != nil {
 		body = n.Bookmark.URL
 	}
-	indexText := n.IndexText()
+	indexText := s.st.IndexText(n)
 	if utf8.RuneCountInString(indexText) > 2<<20 {
 		indexText = string([]rune(indexText)[:2<<20])
 	}

@@ -50,7 +50,7 @@ type Node struct {
 	Title      string    `json:"title"`
 	Subtitle   string    `json:"subtitle"`
 	Content    Sum       `json:"content_hash"`
-	Index      []byte    `json:"-"`
+	HasIndex   bool      `json:"-"`
 	Bookmark   *Bookmark `json:"bookmark,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`

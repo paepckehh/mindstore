@@ -63,7 +63,7 @@ func (s *Service) seed(ctx context.Context) {
 			continue
 		}
 		for _, n := range img.Ordered() {
-			if n.Kind == store.KindBookmark && n.Bookmark != nil && n.Bookmark.URL != "" && n.Bookmark.Favicon.IsZero() && n.IndexText() == "" {
+			if n.Kind == store.KindBookmark && n.Bookmark != nil && n.Bookmark.URL != "" && n.Bookmark.Favicon.IsZero() && s.st.IndexText(n) == "" {
 				s.track(n)
 				s.enqueue(task{space: sp.ID, nodeID: n.ID})
 			}

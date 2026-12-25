@@ -281,6 +281,28 @@ func (w *Writer) flush(batch []*request) {
 	}
 }
 
+type idxMutation struct {
+	id   uuid.UUID
+	text string
+}
+
+func idxMutations(ops []*Op) []idxMutation {
+	var out []idxMutation
+	for _, op := range ops {
+		switch op.Type {
+		case OpCreateNode:
+			if op.ResultNode != nil && op.ResultNode.HasIndex {
+				out = append(out, idxMutation{id: op.ResultNode.ID, text: op.IndexText})
+			}
+		case OpUpdateNode:
+			if op.SetIndex && op.ResultNode != nil {
+				out = append(out, idxMutation{id: op.ResultNode.ID, text: op.IndexText})
+			}
+		}
+	}
+	return out
+}
+
 func (w *Writer) applyBatch(ops []*Op) ([]Change, error) {
 	tx, err := w.st.writerDB.Begin()
 	if err != nil {
@@ -298,6 +320,11 @@ func (w *Writer) applyBatch(ops []*Op) ([]Change, error) {
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	for _, m := range idxMutations(ops) {
+		if err := w.st.writeIndexText(m.id, m.text); err != nil {
+			slog.Error("store: write index text failed", "node", m.id, "error", err)
+		}
 	}
 	return all, nil
 }
