@@ -708,7 +708,7 @@ fans events to other tabs via `BroadcastChannel`; if it closes, another tab is e
 fallback is one EventSource per tab where Web Locks/BroadcastChannel are unavailable.
 
 Per space a **hub** goroutine owns the subscriber set (register / unregister / publish
-through channels, no locks):
+through channels, no locks); hubs are created lazily only for existing spaces:
 
 - The event is serialized once; every subscriber gets the same bytes.
 - Each subscriber has a small bounded channel; a full buffer evicts that subscriber
@@ -725,8 +725,8 @@ a raised read timeout). HTTP/2 matters: HTTP/1.1 allows only six connections per
 across tabs.
 
 Events: `hello` (you or anonymous, users online, current `seq`), `node.upsert` (whole
-node after server normalization), `node.delete`, `space.rename`, `trash.*`,
-`presence`, `presence.leave`, `reset`. The stream itself is public for anonymous
+node after server normalization, including affected parents and shifted siblings),
+`node.delete`, `space.rename`, `trash.*`, `presence`, `presence.leave`, `reset`. The stream itself is public for anonymous
 readers; authenticated subscribers additionally see presence. **Presence is
 ephemeral**: view, selection, live cursor position, laser/reactions of authenticated
 users, sent at most ~20 Hz while moving, relayed latest-wins, never stored, never
@@ -740,7 +740,8 @@ client leaves presence and continues reading anonymously.
 2. The client applies its own change immediately and marks it pending.
 3. The write queue commits the batch and swaps the RAM image.
 4. The hub publishes `node.upsert`/`node.delete`/`trash.*` with the server's result
-   (final position, depth, timestamps); the client reconciles and clears `pending`.
+   (final position, depth, timestamps, and the parent/sibling nodes whose
+   `child_count` or `pos` changed); the client reconciles and clears `pending`.
 5. Incoming events touching one of the client's own pending changes are dropped until
    its acknowledgement arrives — the local change is the better guess; on rejection
    the authoritative node is hydrated and an error toast shown (2.9).

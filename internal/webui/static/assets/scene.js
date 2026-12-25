@@ -18,6 +18,7 @@ const CARD_H = 104;
 const MIN_SCALE = 0.14;
 const MAX_SCALE = 2.6;
 
+const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 export class Scene {
@@ -509,6 +510,8 @@ export class Scene {
       if (!off.x.active && !off.y.active) {
         off.x.snap(0);
         off.y.snap(0);
+        this.engine.springs.delete(off.x);
+        this.engine.springs.delete(off.y);
         this.rootOffsets.delete(id);
       }
     }
@@ -658,13 +661,14 @@ export class Scene {
     const card = e.target.closest('.node-card');
     if (card) {
       this.clickCandidate = { id: card.dataset.id, time: performance.now() };
-      this.dragging = {
+      const drag = {
         id: card.dataset.id,
         startX: e.clientX,
         startY: e.clientY,
         moved: false,
         pointerId: e.pointerId,
       };
+      this.dragging = drag;
       const dn = this.state.nodes.get(card.dataset.id);
       if (dn) {
         const sibs = dn.parent_id && dn.parent_id !== ZERO_UUID ? this.app.getChildren(dn.parent_id) : this.state.roots;

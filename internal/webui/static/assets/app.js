@@ -241,6 +241,7 @@ function getChildren(id) { return state.children.get(id) || []; }
 
 function applyNode(node) {
   if (!node || !node.id) return;
+  if (node.space_id && state.spaceId && node.space_id !== state.spaceId) return;
   state.nodes.set(node.id, node);
   rebuildIndex();
   clearNodePending(node.id);
@@ -260,6 +261,8 @@ function clearNodePending(id) {
 }
 
 function removeSubtreeLocal(id) {
+  const rootNode = state.nodes.get(id);
+  const parentId = rootNode && rootNode.parent_id && rootNode.parent_id !== ZERO_UUID && state.nodes.has(rootNode.parent_id) ? rootNode.parent_id : null;
   const toRemove = [];
   const walk = (cur) => {
     toRemove.push(cur);
@@ -274,10 +277,8 @@ function removeSubtreeLocal(id) {
   }
   rebuildIndex();
   if (toRemove.includes(state.focusId)) {
-    const node = state.nodes.get(id);
-    state.focusId = node ? node.parent_id : null;
-    if (state.focusId === ZERO_UUID) state.focusId = null;
-    state.selectedId = state.focusId;
+    state.focusId = parentId;
+    state.selectedId = parentId;
     state.stageOpen = false;
     renderStage();
   }
@@ -475,7 +476,7 @@ async function loadSnapshot(spaceId) {
   const pendingKeep = new Map();
   for (const id of state.pendingNodes) {
     const n = state.nodes.get(id);
-    if (n && !nodes.has(id)) pendingKeep.set(id, n);
+    if (n && n.space_id === spaceId && !nodes.has(id)) pendingKeep.set(id, n);
   }
   state.nodes = nodes;
   for (const [id, n] of pendingKeep) state.nodes.set(id, n);
@@ -537,6 +538,7 @@ function handleEvent(ev) {
     case 'node.upsert': {
       const node = ev.data;
       if (!node || !node.id) break;
+      if (node.space_id && node.space_id !== state.spaceId) break;
       if (state.pendingNodes.has(node.id)) break;
       const existed = state.nodes.has(node.id);
       state.nodes.set(node.id, node);
@@ -1707,6 +1709,7 @@ async function commitDraft() {
 async function createNode({ parentId = '', title, subtitle = '', kind = 2, pos = 0, url = '', markdown = undefined, text = undefined }, opts = {}) {
   if (!isAuthed()) { openLogin('Zum Erstellen anmelden'); return null; }
   if (!title || !title.trim()) title = 'Neuer Knoten';
+  const reqSpace = state.spaceId;
   const tempId = crypto.randomUUID();
   const parentNode = parentId ? state.nodes.get(parentId) : null;
   const siblings = parentId ? getChildren(parentId) : state.roots;
@@ -1740,7 +1743,8 @@ async function createNode({ parentId = '', title, subtitle = '', kind = 2, pos =
   if (markdown !== undefined) payload.markdown = markdown;
   if (text !== undefined) payload.text = text;
   try {
-    const created = await api(`/api/v1/s/${state.spaceId}/nodes`, { method: 'POST', json: payload });
+    const created = await api(`/api/v1/s/${reqSpace}/nodes`, { method: 'POST', json: payload });
+    if (state.spaceId !== reqSpace) return null;
     state.nodes.delete(tempId);
     state.pendingNodes.delete(tempId);
     applyNode(created);
@@ -1757,6 +1761,7 @@ async function createNode({ parentId = '', title, subtitle = '', kind = 2, pos =
     refreshSpaces();
     return created;
   } catch (e) {
+    if (state.spaceId !== reqSpace) return null;
     state.nodes.delete(tempId);
     state.pendingNodes.delete(tempId);
     rebuildIndex();
@@ -3239,6 +3244,7 @@ async function switchSpace(spaceId, urlState = null) {
   state.editingMarkdown = false;
   state.focusId = null;
   state.open = new Set();
+  state.pendingNodes.clear();
   state.mdTexts.clear();
   state.presences.clear();
   state.follow = null;

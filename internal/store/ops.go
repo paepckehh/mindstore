@@ -239,7 +239,7 @@ func decBlobRef(tx *sql.Tx, sum Sum) error {
 	return err
 }
 
-func shiftInsertTx(tx *sql.Tx, space, parent uuid.UUID, at int) error {
+func shiftInsertTx(tx *sql.Tx, space, parent uuid.UUID, at int) ([]uuid.UUID, error) {
 	var rows *sql.Rows
 	var err error
 	if parent == uuid.Nil {
@@ -248,36 +248,36 @@ func shiftInsertTx(tx *sql.Tx, space, parent uuid.UUID, at int) error {
 		rows, err = tx.Query(`SELECT id FROM nodes WHERE space_id = ? AND parent_id = ? AND pos >= ? ORDER BY pos DESC`, space[:], parent[:], at)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var ids []uuid.UUID
 	for rows.Next() {
 		var b []byte
 		if err := rows.Scan(&b); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		u, err := uuid.FromBytes(b)
 		if err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		ids = append(ids, u)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return nil, err
 	}
 	rows.Close()
 	for _, id := range ids {
 		if _, err := tx.Exec(`UPDATE nodes SET pos = pos + 1 WHERE id = ?`, id[:]); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return ids, nil
 }
 
-func shiftRemoveTx(tx *sql.Tx, space, parent uuid.UUID, removedPos int) error {
+func shiftRemoveTx(tx *sql.Tx, space, parent uuid.UUID, removedPos int) ([]uuid.UUID, error) {
 	var rows *sql.Rows
 	var err error
 	if parent == uuid.Nil {
@@ -286,33 +286,49 @@ func shiftRemoveTx(tx *sql.Tx, space, parent uuid.UUID, removedPos int) error {
 		rows, err = tx.Query(`SELECT id FROM nodes WHERE space_id = ? AND parent_id = ? AND pos > ? ORDER BY pos ASC`, space[:], parent[:], removedPos)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var ids []uuid.UUID
 	for rows.Next() {
 		var b []byte
 		if err := rows.Scan(&b); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		u, err := uuid.FromBytes(b)
 		if err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		ids = append(ids, u)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return nil, err
 	}
 	rows.Close()
 	for _, id := range ids {
 		if _, err := tx.Exec(`UPDATE nodes SET pos = pos - 1 WHERE id = ?`, id[:]); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return ids, nil
+}
+
+func nodeUpsertChangesTx(tx *sql.Tx, space uuid.UUID, ids []uuid.UUID, skip map[uuid.UUID]bool) ([]Change, error) {
+	var out []Change
+	for _, id := range ids {
+		if id == uuid.Nil || skip[id] {
+			continue
+		}
+		skip[id] = true
+		n, err := loadNodeTx(tx, space, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, Change{Type: "node.upsert", Node: n})
+	}
+	return out, nil
 }
 
 func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
@@ -379,7 +395,8 @@ func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		}
 		pos = int(op.Pos)
 	}
-	if err := shiftInsertTx(tx, op.Space, op.Parent, pos); err != nil {
+	shifted, err := shiftInsertTx(tx, op.Space, op.Parent, pos)
+	if err != nil {
 		return nil, err
 	}
 	id := op.NodeID
@@ -430,7 +447,22 @@ func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		return nil, err
 	}
 	op.ResultNode = loaded
-	return nodeChangesOfType("node.upsert", loaded), nil
+	changes := nodeChangesOfType("node.upsert", loaded)
+	skip := map[uuid.UUID]bool{loaded.ID: true}
+	if op.Parent != uuid.Nil {
+		parent, err := loadNodeTx(tx, op.Space, op.Parent)
+		if err != nil {
+			return nil, err
+		}
+		skip[parent.ID] = true
+		changes = append(changes, Change{Type: "node.upsert", Node: parent})
+	}
+	extra, err := nodeUpsertChangesTx(tx, op.Space, shifted, skip)
+	if err != nil {
+		return nil, err
+	}
+	changes = append(changes, extra...)
+	return changes, nil
 }
 
 func opUpdateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
@@ -618,14 +650,13 @@ func opMoveNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 			targetCount--
 		}
 	} else {
+		var cc int
+		if err := tx.QueryRow(`SELECT child_count FROM nodes WHERE id = ?`, newParent[:]).Scan(&cc); err != nil {
+			return nil, err
+		}
+		targetCount = cc
 		if sameParent {
-			targetCount = int(node.ChildCount) - 1
-		} else {
-			var cc int
-			if err := tx.QueryRow(`SELECT child_count FROM nodes WHERE id = ?`, newParent[:]).Scan(&cc); err != nil {
-				return nil, err
-			}
-			targetCount = cc
+			targetCount--
 		}
 	}
 	if targetCount < 0 {
@@ -644,12 +675,14 @@ func opMoveNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		uuidPtrArg(newParent), newBase, node.ID[:]); err != nil {
 		return nil, err
 	}
+	oldParent := node.Parent
+	removedShifted, err := shiftRemoveTx(tx, op.Space, oldParent, int(node.Pos))
+	if err != nil {
+		return nil, err
+	}
 	if !sameParent {
-		if err := shiftRemoveTx(tx, op.Space, node.Parent, int(node.Pos)); err != nil {
-			return nil, err
-		}
-		if node.Parent != uuid.Nil {
-			if _, err := tx.Exec(`UPDATE nodes SET child_count = child_count - 1 WHERE id = ?`, node.Parent[:]); err != nil {
+		if oldParent != uuid.Nil {
+			if _, err := tx.Exec(`UPDATE nodes SET child_count = child_count - 1 WHERE id = ?`, oldParent[:]); err != nil {
 				return nil, err
 			}
 		}
@@ -658,12 +691,9 @@ func opMoveNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 				return nil, err
 			}
 		}
-	} else {
-		if err := shiftRemoveTx(tx, op.Space, node.Parent, int(node.Pos)); err != nil {
-			return nil, err
-		}
 	}
-	if err := shiftInsertTx(tx, op.Space, newParent, finalPos); err != nil {
+	insertedShifted, err := shiftInsertTx(tx, op.Space, newParent, finalPos)
+	if err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`UPDATE nodes SET pos = ? WHERE id = ?`, finalPos, node.ID[:]); err != nil {
@@ -684,16 +714,34 @@ func opMoveNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		return nil, err
 	}
 	changes := make([]Change, 0, len(ids))
+	skip := map[uuid.UUID]bool{}
 	for _, id := range ids {
 		n, err := loadNodeTx(tx, op.Space, id)
 		if err != nil {
 			return nil, err
 		}
+		skip[id] = true
 		if id == node.ID {
 			op.ResultNode = n
 		}
 		changes = append(changes, Change{Type: "node.upsert", Node: n})
 	}
+	var extraIDs []uuid.UUID
+	if !sameParent {
+		if oldParent != uuid.Nil {
+			extraIDs = append(extraIDs, oldParent)
+		}
+		if newParent != uuid.Nil {
+			extraIDs = append(extraIDs, newParent)
+		}
+	}
+	extraIDs = append(extraIDs, removedShifted...)
+	extraIDs = append(extraIDs, insertedShifted...)
+	extra, err := nodeUpsertChangesTx(tx, op.Space, extraIDs, skip)
+	if err != nil {
+		return nil, err
+	}
+	changes = append(changes, extra...)
 	return changes, nil
 }
 
@@ -807,7 +855,8 @@ func opDeleteNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	if _, err := tx.Exec(`DELETE FROM nodes WHERE id = ?`, node.ID[:]); err != nil {
 		return nil, err
 	}
-	if err := shiftRemoveTx(tx, op.Space, node.Parent, int(node.Pos)); err != nil {
+	shifted, err := shiftRemoveTx(tx, op.Space, node.Parent, int(node.Pos))
+	if err != nil {
 		return nil, err
 	}
 	if node.Parent != uuid.Nil {
@@ -821,10 +870,23 @@ func opDeleteNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		SubtreeCount: len(nodes), RootTitle: node.Title, RootKind: node.Kind,
 	}
 	deletedIDs := make([]uuid.UUID, 0, len(nodes))
+	skip := map[uuid.UUID]bool{}
 	for _, tn := range nodes {
+		skip[tn.ID] = true
 		deletedIDs = append(deletedIDs, tn.ID)
 	}
-	return []Change{{Type: "node.delete", Node: node, NodeID: node.ID, ParentID: node.Parent, TrashID: trashID, SubtreeCount: len(nodes), DeletedIDs: deletedIDs}}, nil
+	changes := []Change{{Type: "node.delete", Node: node, NodeID: node.ID, ParentID: node.Parent, TrashID: trashID, SubtreeCount: len(nodes), DeletedIDs: deletedIDs}}
+	var extraIDs []uuid.UUID
+	if node.Parent != uuid.Nil {
+		extraIDs = append(extraIDs, node.Parent)
+	}
+	extraIDs = append(extraIDs, shifted...)
+	extra, err := nodeUpsertChangesTx(tx, op.Space, extraIDs, skip)
+	if err != nil {
+		return nil, err
+	}
+	changes = append(changes, extra...)
+	return changes, nil
 }
 
 func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
@@ -921,7 +983,8 @@ func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 			return nil, err
 		}
 	}
-	if err := shiftInsertTx(tx, op.Space, targetParent, finalPos); err != nil {
+	shifted, err := shiftInsertTx(tx, op.Space, targetParent, finalPos)
+	if err != nil {
 		return nil, err
 	}
 	sorted := append([]trashNode(nil), p.Nodes...)
@@ -967,17 +1030,29 @@ func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	}
 	var out []Change
 	var rootNode *Node
+	skip := map[uuid.UUID]bool{}
 	for _, rn := range restored {
 		loaded, err := loadNodeTx(tx, op.Space, rn.ID)
 		if err != nil {
 			return nil, err
 		}
+		skip[loaded.ID] = true
 		op.ResultNodes = append(op.ResultNodes, loaded)
 		if loaded.ID == root.ID {
 			rootNode = loaded
 		}
 		out = append(out, Change{Type: "node.upsert", Node: loaded})
 	}
+	var extraIDs []uuid.UUID
+	if targetParent != uuid.Nil {
+		extraIDs = append(extraIDs, targetParent)
+	}
+	extraIDs = append(extraIDs, shifted...)
+	extra, err := nodeUpsertChangesTx(tx, op.Space, extraIDs, skip)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, extra...)
 	if rootNode == nil {
 		rootNode = op.ResultNodes[0]
 	}

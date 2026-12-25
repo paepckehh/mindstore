@@ -298,7 +298,7 @@ func TestSnapshotNDJSONAndJSON(t *testing.T) {
 	if obj["auth"].(map[string]any)["authenticated"] != true {
 		t.Fatalf("auth hint: %v", obj["auth"])
 	}
-	if obj["seq"].(float64) != 2 {
+	if obj["seq"].(float64) != 3 {
 		t.Fatalf("seq = %v", obj["seq"])
 	}
 }

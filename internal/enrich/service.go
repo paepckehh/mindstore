@@ -19,8 +19,11 @@ type Service struct {
 	fs      *filestore.Store
 	fetcher *Fetcher
 	logger  *slog.Logger
-	tasks   chan task
 	done    chan struct{}
+
+	queueMu sync.Mutex
+	queue   []task
+	wake    chan struct{}
 
 	seenMu sync.Mutex
 	seen   map[uuid.UUID]string
@@ -37,7 +40,7 @@ func New(st *store.Store, fs *filestore.Store, logger *slog.Logger, allowPrivate
 	}
 	return &Service{
 		st: st, fs: fs, fetcher: NewFetcher(allowPrivate), logger: logger,
-		tasks: make(chan task, 1024), done: make(chan struct{}), seen: map[uuid.UUID]string{},
+		done: make(chan struct{}), wake: make(chan struct{}, 1), seen: map[uuid.UUID]string{},
 	}
 }
 
@@ -99,26 +102,54 @@ func (s *Service) onChanges(space uuid.UUID, changes []store.Change) {
 }
 
 func (s *Service) enqueue(t task) {
+	s.queueMu.Lock()
+	s.queue = append(s.queue, t)
+	s.queueMu.Unlock()
 	select {
-	case s.tasks <- t:
+	case s.wake <- struct{}{}:
 	default:
-		s.logger.Warn("enrich: task queue full, dropping bookmark task")
+	}
+}
+
+func (s *Service) next(ctx context.Context) (task, bool) {
+	for {
+		select {
+		case <-ctx.Done():
+			return task{}, false
+		default:
+		}
+		s.queueMu.Lock()
+		if len(s.queue) > 0 {
+			t := s.queue[0]
+			s.queue[0] = task{}
+			s.queue = s.queue[1:]
+			if len(s.queue) == 0 {
+				s.queue = nil
+			}
+			s.queueMu.Unlock()
+			return t, true
+		}
+		s.queueMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return task{}, false
+		case <-s.wake:
+		}
 	}
 }
 
 func (s *Service) run(ctx context.Context) {
 	defer close(s.done)
 	for {
-		select {
-		case <-ctx.Done():
+		t, ok := s.next(ctx)
+		if !ok {
 			return
-		case t := <-s.tasks:
-			fctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			if _, err := s.EnrichBookmark(fctx, t.space, t.nodeID); err != nil && ctx.Err() == nil {
-				s.logger.Debug("enrich: bookmark failed", "node", t.nodeID, "error", err)
-			}
-			cancel()
 		}
+		fctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		if _, err := s.EnrichBookmark(fctx, t.space, t.nodeID); err != nil && ctx.Err() == nil {
+			s.logger.Debug("enrich: bookmark failed", "node", t.nodeID, "error", err)
+		}
+		cancel()
 	}
 }
 

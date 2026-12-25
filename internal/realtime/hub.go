@@ -406,6 +406,12 @@ func (m *Manager) SetPresenceTTL(d time.Duration) {
 	m.mu.Unlock()
 }
 
+func (m *Manager) Count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.hubs)
+}
+
 func (m *Manager) Hub(space uuid.UUID) *Hub {
 	m.mu.Lock()
 	defer m.mu.Unlock()

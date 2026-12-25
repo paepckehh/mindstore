@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"paepcke.de/mindstore/internal/enrich"
 	"paepcke.de/mindstore/internal/store"
 )
@@ -34,6 +36,23 @@ func newTestEnrich(t *testing.T, e *testEnv) *enrich.Service {
 	t.Helper()
 	svc := enrich.New(e.st, e.fs, slog.New(slog.NewTextHandler(io.Discard, nil)), true)
 	return svc
+}
+
+// Snapshot requests for unknown spaces must not allocate per-space hubs
+// (anonymous requests would otherwise leak goroutines and map entries).
+func TestSnapshotUnknownSpaceDoesNotCreateHub(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, false)
+	e.startHTTP(t)
+	unknown := uuid.New()
+	resp := doReq(t, "GET", e.httpS.URL+"/api/v1/s/"+unknown.String(), nil, nil, false, "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown space snapshot = %d", resp.StatusCode)
+	}
+	if got := e.hubs.Count(); got != 0 {
+		t.Fatalf("unknown snapshot created %d hub(s)", got)
+	}
 }
 
 // P3-13: manual favicon fetch must be rate limited so rapid repeats cannot

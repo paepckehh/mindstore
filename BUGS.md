@@ -1,8 +1,71 @@
 # BUGS.md — Verifizierte Fehler (Bug-Hunt)
 
-Stand: 2026-12-24. Nur codepfad-verified Befunde; Verdachtsfälle sind separat markiert.
+Stand: 2026-12-25. Nur codepfad-verified Befunde; Verdachtsfälle sind separat markiert.
 
-## Status nach Fix-Runde (dieser Commit)
+## Runde 2 (2026-12-25)
+
+Behoben mit Test (Test scheitert am Fix-vorher-Stand, besteht danach):
+
+- **P1-1** · `scene.js` rief in `onPointerDown` das nicht definierte `ZERO_UUID`
+  und die nicht deklarierte Variable `drag` auf (Regression aus Runde 1, `P2-7`).
+  Jeder Klick auf eine Karte warf eine `ReferenceError`, die Sibling-Achse und
+  Drop-Mitte wurden nie berechnet. Test: `TestScenePointerDownComputesDragAxisViaNode`.
+- **P1-2** · `opMoveNode` verwendete beim Umsortieren innerhalb desselben
+  Nicht-Root-Elternknotens `node.ChildCount` (des verschobenen Knotens) statt
+  `child_count` des Elternknotens; Positionen > 1 wurden mit `ErrValidation`
+  abgelehnt. Test: `TestStructuralChangesIncludeParentsAndShiftedSiblings`.
+- **P1-3** · `handleSnapshot` legte für jede gültige, aber unbekannte Space-UUID
+  einen Hub an, bevor die Existenz geprüft wurde. Anonyme Requests konnten so
+  unbegrenzt Goroutinen und Map-Einträge im Manager leaken. Jetzt wird der Hub
+  erst nach erfolgreicher Space-Prüfung erzeugt. Test:
+  `TestSnapshotUnknownSpaceDoesNotCreateHub`.
+- **P2-4** · Strukturelle Operationen (Create/Delete/Move/Restore) publizierten
+  nur die neuen/verschobenen Knoten selbst; `child_count` des Elternknotens und
+  `pos` verschobener Geschwister blieben bei SSE-Clients bis zum Reload stale.
+  Die Change-Liste enthält jetzt die betroffenen Eltern- und Geschwisterknoten
+  (dedupliziert per `skip`-Set); Snapshot-`seq` zählt diese Events mit. Test:
+  `TestStructuralChangesIncludeParentsAndShiftedSiblings`.
+- **P2-5** · `scene.js` entfernte beim Aufräumen von `rootOffsets` die Springs aus
+  der Map, aber nicht aus `engine.springs` (Leak bei wiederholtem Fokus/Flug).
+  Test: `TestSceneRootOffsetCleanupViaNode`.
+- **P2-6** · `markdown.js` `safeUrl` ließ protokoll-relative Pfade mit Backslash
+  (`/\evil.example`) durch; Browser normalisieren `\` zu `/` und lösen auf eine
+  fremde Origin auf. Backslashes in relativen Pfaden werden jetzt abgelehnt.
+  Test: `TestMarkdownSanitizerViaNode`.
+- **P2-7** · `enrich.Service` verwarf bei vollem 1024er-Task-Kanal neue Bookmark-
+  Tasks, markierte die URL aber bereits in `seen`; bei Bursts oder >1024
+  Lesezeichen gingen Enrichments dauerhaft verloren. Ersetzt durch eine
+  nicht blockierende, abarbeitbare Queue mit Wake-Signal. Test:
+  `TestEnrichQueueDoesNotDropBurst`.
+- **P2-8** · `app.js` `removeSubtreeLocal` las den Elternknoten erst, nachdem der
+  Teilbaum aus `state.nodes` gelöscht war; Fokus/Auswahl fielen dadurch auf `null`
+  statt auf den Elternknoten (auch bei Remote-Delete). Eltern-ID wird jetzt vor
+  dem Löschen ermittelt. Test: `TestAppUIStateInvariantsViaNode`.
+- **P2-9** · Space-Wechsel: `switchSpace` leerte `pendingNodes` nicht, und
+  `loadSnapshot` übernahm pending Knoten des alten Space in den neuen; zusätzlich
+  fehlten Space-ID-Guards für verspätete Antworten/Events. `pendingNodes` wird
+  geleert, `loadSnapshot` filtert nach `space_id`, `applyNode`/`node.upsert`
+  ignorieren fremde Spaces, `createNode` bricht nach Space-Wechsel ab. Test:
+  `TestAppUIStateInvariantsViaNode`.
+
+Beobachtungen (nicht behoben, Begründung):
+
+- `allowBucket`-Maps (`pres`, `favFetch` in `internal/server/api.go`) wachsen pro
+  `user/nodeID` unbegrenzt; betrifft nur authentifizierte Nutzer, bisher kein
+  Aufräum-Mechanismus. Kein akuter Korruptions- oder Sicherheitsfehler; späterer
+  Prune/Reset bei Schwellwert möglich.
+- Weitere async UI-Handler (`moveNode`, `deleteNode`, `updateNodeField`,
+  `saveMarkdownNow`, `uploadFiles`) haben noch keinen vollständigen Space-Wechsel-
+  Guard; `applyNode`/Events verhindern bereits das Einschleusen fremder Knoten,
+  Folgeaktionen eines alten Requests sind aber noch möglich.
+- `handleCreateNode` übernimmt ein optionales `bookmark.favicon_hash`/
+  `checked_at` vom Client; dadurch kann eine authentifizierte Anfrage einen
+  Blob-Ref auf einen beliebigen/nicht vorhandenen Hash setzen (Scrub meldet
+  missing). Kein Code-Ausführungsrisiko.
+
+**Bilanz Runde 2:** 9 behoben (Go ×4 mit Tests, JS ×5 mit Node-Tests), 3 Beobachtungen.
+
+## Runde 1 (2026-12-24, Fix-Runde)
 
 Behoben mit Test (Test scheitert am Fix-vorher-Stand, besteht danach):
 

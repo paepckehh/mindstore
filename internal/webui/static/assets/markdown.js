@@ -20,7 +20,7 @@ function safeUrl(raw, forImage = false) {
     return '';
   }
   if (/^https?:\/\//i.test(url) || /^mailto:/i.test(url)) return url;
-  if (url.startsWith('/') && !url.startsWith('//')) return url;
+  if (url.startsWith('/') && !url.startsWith('//') && !url.includes('\\')) return url;
   return '';
 }
 

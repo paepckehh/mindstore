@@ -107,10 +107,15 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid space id")
 		return
 	}
+	if s.st.Image(space) == nil {
+		writeErr(w, http.StatusNotFound, "space not found")
+		return
+	}
 	hub := s.hubs.Hub(space)
 	seq := hub.Seq()
-	space, img, ok := s.spaceImage(w, r)
-	if !ok {
+	img := s.st.Image(space)
+	if img == nil {
+		writeErr(w, http.StatusNotFound, "space not found")
 		return
 	}
 	sp, err := s.st.GetSpace(r.Context(), space)

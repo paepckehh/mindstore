@@ -52,7 +52,8 @@ renders it as a spatial **Mission Control observatory** in the browser.
   runtime are inside one binary. No npm, no build step, no CDN, no telemetry.
 - **Every change is ordered by the server.** A central write queue commits batches in
   SQLite, swaps a RAM image strictly after commit, then publishes an SSE event with a
-  monotonic sequence number. No CRDT, no OT, no silent data loss.
+  monotonic sequence number (structural writes also push updated parent and shifted
+  sibling nodes). No CRDT, no OT, no silent data loss.
 
 ## 🖼️ The tour
 
@@ -136,7 +137,7 @@ MINDSTORE_LOGIN_LINE1='Willkommen im Mindstore.' \
 <tr><td>🔗 <b>Static links to exact expand/collapse state</b></td><td>The URL is the view: <code>/s/{space}/n/{node}?open={id1,id2}</code>. Deep links auto-expand ancestors, the inspector copies the exact link, reload and back/forward restore the same open trail, focus and stage — including toggled roots.</td></tr>
 <tr><td>🔓 <b>Public read, auth-gated write</b></td><td>No login wall. Anonymous visitors pan, zoom, search, open Markdown/PDF/bookmarks, download files, use Atlas and watch live changes. OIDC login is a compact top-right control and only unlocks mutations and presence.</td></tr>
 <tr><td>🧠 <b>Grounded AI — never silent</b></td><td>Optional ATLAS ask bar streams answers grounded in node titles/content. Citations are validated against real node IDs, clicking a chip flies the camera to the source, and suggestions arrive as ghost cards until you accept them through the normal write queue.</td></tr>
-<tr><td>🛰️ <b>Shared realtime stream</b></td><td>One <code>EventSource</code> per browser via Web Locks leader tab + <code>BroadcastChannel</code> fan-out. Snapshot <code>seq</code> seeds <code>?since=</code>, a 1024-event ring replays gaps, older gaps send <code>reset</code>, slow subscribers are evicted, and heartbeats keep proxies open.</td></tr>
+<tr><td>🛰️ <b>Shared realtime stream</b></td><td>One <code>EventSource</code> per browser via Web Locks leader tab + <code>BroadcastChannel</code> fan-out. Snapshot <code>seq</code> seeds <code>?since=</code>, a 1024-event ring replays gaps, older gaps send <code>reset</code>, slow subscribers are evicted, and heartbeats keep proxies open. Structural writes also publish the affected parent/sibling nodes so counts and order stay consistent.</td></tr>
 <tr><td>👥 <b>Presence, follow &amp; presenter</b></td><td>Authenticated users get live world-space cursors, selection rings, laser pointer and emoji reactions — throttled at 20 Hz, latest-wins, never stored or replayed. Click an avatar to follow someone; any local input detaches with a hint. Presenter mode shares your camera with followers.</td></tr>
 <tr><td>📝 <b>Content stage</b></td><td>Markdown editor with live preview and an allowlist sanitizer (raw HTML escaped, dangerous URLs dropped), debounced saves + local draft recovery, sandboxed PDF viewer, office/file downloads, bookmark URL editing, inspector with metadata and deep-link copy.</td></tr>
 <tr><td>🗑️ <b>Recoverable trash &amp; undo</b></td><td>Delete moves the whole subtree snapshot (zstd JSON) to <code>trash</code>; blob refcounts stay reserved. Restore validates capacity/depth (with „In Wurzel“ fallback), purge releases refs after 30 days or manually. Undo toasts cover create, rename, move, delete and content.</td></tr>
