@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="480" viewBox="0 0 1280 480" role="img" aria-label="mindstore — Mission Control. Public read. OIDC write. One mind-space tree.">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#04050c"/>
+      <stop offset=".5" stop-color="#0b0920"/>
+      <stop offset="1" stop-color="#071120"/>
+    </linearGradient>
+    <radialGradient id="gViolet" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#7c3aed" stop-opacity=".7"/>
+      <stop offset="1" stop-color="#7c3aed" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gCyan" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#06b6d4" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gFuchsia" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#db2777" stop-opacity=".5"/>
+      <stop offset="1" stop-color="#db2777" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#c4b5fd"/>
+      <stop offset=".45" stop-color="#f0abfc"/>
+      <stop offset=".8" stop-color="#fcd34d"/>
+      <stop offset="1" stop-color="#67e8f9"/>
+    </linearGradient>
+    <linearGradient id="chipLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c3aed" stop-opacity=".9"/>
+      <stop offset="1" stop-color="#06b6d4" stop-opacity=".9"/>
+    </linearGradient>
+    <pattern id="grid" width="56" height="56" patternUnits="userSpaceOnUse">
+      <path d="M56 0H0V56" fill="none" stroke="#96aaff" stroke-opacity=".07"/>
+    </pattern>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="42"/>
+    </filter>
+  </defs>
+  <rect width="1280" height="480" fill="url(#bg)"/>
+  <rect width="1280" height="480" fill="url(#grid)"/>
+  <ellipse cx="190" cy="120" rx="280" ry="220" fill="url(#gViolet)" filter="url(#soft)"/>
+  <ellipse cx="1060" cy="150" rx="300" ry="220" fill="url(#gCyan)" filter="url(#soft)"/>
+  <ellipse cx="760" cy="430" rx="320" ry="180" fill="url(#gFuchsia)" filter="url(#soft)"/>
+
+  <!-- mind-space constellation -->
+  <g opacity=".95">
+    <g stroke="#c4b5fd" stroke-opacity=".32" stroke-width="1.2" fill="none">
+      <path d="M840 250L940 150M840 250L1010 260M840 250L900 360M940 150L1035 105M940 150L1050 170M1010 260L1075 320M1010 260L1100 210M900 360L850 420M900 360L985 400"/>
+      <path d="M620 250L720 315M620 250L690 170"/>
+    </g>
+    <g>
+      <circle cx="840" cy="250" r="26" fill="#120a2a" stroke="#f0abfc" stroke-width="2"/>
+      <circle cx="840" cy="250" r="7" fill="#f0abfc"/>
+      <circle cx="620" cy="250" r="19" fill="#0d1024" stroke="#67e8f9" stroke-width="2"/>
+      <circle cx="620" cy="250" r="5" fill="#67e8f9"/>
+      <circle cx="720" cy="315" r="13" fill="#0d1024" stroke="#c4b5fd" stroke-width="2"/>
+      <circle cx="690" cy="170" r="12" fill="#0d1024" stroke="#fcd34d" stroke-width="2"/>
+      <circle cx="940" cy="150" r="15" fill="#0d1024" stroke="#fb7185" stroke-width="2"/>
+      <circle cx="1035" cy="105" r="9" fill="#fcd34d"/>
+      <circle cx="1050" cy="170" r="8" fill="#67e8f9"/>
+      <circle cx="1010" cy="260" r="15" fill="#0d1024" stroke="#6ee7b7" stroke-width="2"/>
+      <circle cx="1075" cy="320" r="8" fill="#6ee7b7"/>
+      <circle cx="1100" cy="210" r="7" fill="#c4b5fd"/>
+      <circle cx="900" cy="360" r="13" fill="#0d1024" stroke="#c4b5fd" stroke-width="2"/>
+      <circle cx="850" cy="420" r="7" fill="#f0abfc"/>
+      <circle cx="985" cy="400" r="8" fill="#67e8f9"/>
+    </g>
+  </g>
+
+  <!-- title block -->
+  <g transform="translate(72 98)">
+    <rect x="0" y="0" width="150" height="30" rx="15" fill="#0d1024" stroke="url(#chipLine)" stroke-width="1.2"/>
+    <text x="75" y="20" text-anchor="middle" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" fill="#c4b5fd" letter-spacing="2">MISSION CONTROL</text>
+    <text x="0" y="104" font-family="ui-sans-serif,system-ui,sans-serif" font-size="78" font-weight="800" fill="url(#title)" letter-spacing="-2">mindstore</text>
+    <text x="2" y="150" font-family="ui-sans-serif,system-ui,sans-serif" font-size="21" fill="#e8eaff">Public read. OIDC write. One living tree of ideas.</text>
+    <text x="2" y="182" font-family="ui-sans-serif,system-ui,sans-serif" font-size="14" fill="#9aa0c4">One static Go binary · SQLite + RAM image · FTS5 search · PDF/OCR · SSE live canvas</text>
+    <g transform="translate(2 218)" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">
+      <rect x="0" y="0" width="78" height="26" rx="13" fill="#0d1024" stroke="#7c3aed" stroke-opacity=".7"/>
+      <text x="39" y="17" text-anchor="middle" fill="#c4b5fd">CGO-free</text>
+      <rect x="88" y="0" width="92" height="26" rx="13" fill="#0d1024" stroke="#06b6d4" stroke-opacity=".7"/>
+      <text x="134" y="17" text-anchor="middle" fill="#67e8f9">Public read</text>
+      <rect x="190" y="0" width="88" height="26" rx="13" fill="#0d1024" stroke="#f59e0b" stroke-opacity=".7"/>
+      <text x="234" y="17" text-anchor="middle" fill="#fcd34d">OIDC write</text>
+      <rect x="288" y="0" width="94" height="26" rx="13" fill="#0d1024" stroke="#10b981" stroke-opacity=".7"/>
+      <text x="335" y="17" text-anchor="middle" fill="#6ee7b7">FTS5 + OCR</text>
+      <rect x="392" y="0" width="72" height="26" rx="13" fill="#0d1024" stroke="#db2777" stroke-opacity=".7"/>
+      <text x="428" y="17" text-anchor="middle" fill="#f0abfc">SSE live</text>
+    </g>
+  </g>
+
+  <!-- floating card chips -->
+  <g font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">
+    <g transform="translate(862 84)">
+      <rect width="142" height="46" rx="12" fill="#0d1024" fill-opacity=".9" stroke="#c4b5fd" stroke-opacity=".35"/>
+      <text x="14" y="20" fill="#e8eaff" font-size="12" font-weight="600">Mission Control</text>
+      <text x="14" y="35" fill="#9aa0c4" font-size="10">¶ Markdown · live</text>
+    </g>
+    <g transform="translate(1028 252)">
+      <rect width="132" height="46" rx="12" fill="#0d1024" fill-opacity=".9" stroke="#fcd34d" stroke-opacity=".35"/>
+      <text x="14" y="20" fill="#e8eaff" font-size="12" font-weight="600">Dokumentation</text>
+      <text x="14" y="35" fill="#9aa0c4" font-size="10">★ Lesezeichen</text>
+    </g>
+    <g transform="translate(700 140)">
+      <rect width="116" height="40" rx="12" fill="#0d1024" fill-opacity=".88" stroke="#fb7185" stroke-opacity=".35"/>
+      <text x="12" y="18" fill="#e8eaff" font-size="11" font-weight="600">Bericht Q4</text>
+      <text x="12" y="31" fill="#9aa0c4" font-size="9">▤ PDF</text>
+    </g>
+  </g>
+  <text x="1208" y="452" text-anchor="end" font-family="ui-monospace,monospace" font-size="11" fill="#666c93">paepcke.de/mindstore</text>
+</svg>
