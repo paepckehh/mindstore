@@ -23,6 +23,8 @@ const state = {
   editingMarkdown: false,
   mdTexts: new Map(),
   auth: { authenticated: false, session: null, admin: false, provider: 'Authelia', login_available: false },
+  permissions: new Map(),
+  lists: [],
   agentEnabled: false,
   pendingNodes: new Set(),
   trash: [],
@@ -216,6 +218,37 @@ function formatDate(v) {
 
 function uuidOf(v) { return !v || v === ZERO_UUID ? '' : v; }
 function isAuthed() { return !!state.auth.authenticated; }
+
+const LEVEL_RANK = { view: 1, modify: 2, admin: 3 };
+function nodeRootId(id) {
+  let cur = state.nodes.get(id);
+  let guard = 0;
+  while (cur && guard++ < 300) {
+    if (!cur.parent_id || cur.parent_id === ZERO_UUID || !state.nodes.has(cur.parent_id)) return cur.id;
+    cur = state.nodes.get(cur.parent_id);
+  }
+  return null;
+}
+function rootPerm(rootId) {
+  if (!rootId) return state.auth.admin ? 'admin' : 'view';
+  const known = state.permissions.get(rootId);
+  if (known) return known;
+  if (state.auth.admin) return 'admin';
+  const root = state.nodes.get(rootId);
+  if (isAuthed() && root && state.auth.session?.email && root.created_by === state.auth.session.email) return 'admin';
+  return isAuthed() ? 'modify' : 'view';
+}
+function nodePerm(id) {
+  const root = nodeRootId(id);
+  return root ? rootPerm(root) : (isAuthed() ? 'modify' : 'view');
+}
+function canModifyNode(id) { return isAuthed() && LEVEL_RANK[nodePerm(id)] >= LEVEL_RANK.modify; }
+function canAdminNode(id) { return isAuthed() && LEVEL_RANK[nodePerm(id)] >= LEVEL_RANK.admin; }
+function canCreateUnder(parentId) {
+  if (!isAuthed()) return false;
+  if (!parentId) return true;
+  return canModifyNode(parentId);
+}
 
 function totalNodes() { return state.nodes.size; }
 
@@ -441,7 +474,7 @@ async function loadSnapshot(spaceId) {
   const ct = resp.headers.get('content-type') || '';
   if (ct.includes('application/json')) {
     const obj = await resp.json();
-    meta = { space: obj.space, seq: obj.seq, auth: obj.auth };
+    meta = { space: obj.space, seq: obj.seq, auth: obj.auth, permissions: obj.permissions || {} };
     for (const n of obj.nodes || []) nodes.set(n.id, n);
   } else {
     const reader = resp.body.getReader();
@@ -473,6 +506,7 @@ async function loadSnapshot(spaceId) {
   state.spaceId = spaceId;
   state.spaceName = meta?.space?.name || spaceId;
   state.seq = Number(meta?.seq) || 0;
+  state.permissions = new Map(Object.entries(meta?.permissions || {}));
   const pendingKeep = new Map();
   for (const id of state.pendingNodes) {
     const n = state.nodes.get(id);
@@ -498,6 +532,19 @@ function updateEmptyState() {
   $('empty-state').hidden = !empty;
   $('empty-readonly').hidden = isAuthed();
   $('empty-orbit').hidden = !state.showCrew;
+}
+
+let snapshotReloadTimer = 0;
+function scheduleSnapshotReload() {
+  if (snapshotReloadTimer) return;
+  snapshotReloadTimer = setTimeout(async () => {
+    snapshotReloadTimer = 0;
+    try {
+      await loadSnapshot(state.spaceId);
+      connectEvents();
+      renderAllUI();
+    } catch { /* ignore */ }
+  }, 120);
 }
 
 function connectEvents() {
@@ -551,6 +598,14 @@ function handleEvent(ev) {
       updateEmptyState();
       if (state.atlasOpen) drawAtlas();
       if (!existed) announce(`Neuer Knoten: ${node.title}`);
+      const root = nodeRootId(node.id);
+      if (root && !state.permissions.has(root)) scheduleSnapshotReload();
+      break;
+    }
+    case 'acl.changed':
+    case 'list.changed': {
+      if (ev.type === 'list.changed' && !$('lists-panel').hidden) loadListsPanel();
+      scheduleSnapshotReload();
       break;
     }
     case 'node.delete': {
@@ -878,6 +933,7 @@ function userMenuHTML() {
     renderAuthCorner();
     schedulePresenceSend(true);
   });
+  addItem('Listen verwalten', () => openListsPanel());
   addItem('Systemstatus', () => openSystemStatus());
   if (state.auth.admin) addItem('Admin & Wartung', () => openAdminPanel());
   addItem('Abmelden', () => logout());
@@ -910,8 +966,9 @@ async function logout() {
   state.presences.clear();
   renderPresence();
   renderOnline();
-  renderStage();
+  try { await loadSnapshot(state.spaceId); } catch { /* ignore */ }
   connectEvents();
+  renderAllUI();
   toast('Abgemeldet. Lesen bleibt offen.', { type: 'info' });
   announce('Abgemeldet. Du kannst weiterhin lesen.');
 }
@@ -1107,11 +1164,11 @@ function renderStage() {
   const subInput = $('stage-subtitle');
   if (document.activeElement !== titleInput) titleInput.value = node.title || '';
   if (document.activeElement !== subInput) subInput.value = node.subtitle || '';
-  const editable = isAuthed();
+  const editable = isAuthed() && canModifyNode(node.id);
   titleInput.readOnly = !editable;
   subInput.readOnly = !editable;
   $('stage-delete').textContent = 'Löschen';
-  $('stage-delete').hidden = false;
+  $('stage-delete').hidden = !canAdminNode(node.id);
   renderStageTabs();
   const body = $('stage-body');
   body.replaceChildren();
@@ -1167,6 +1224,7 @@ function renderInspector(body, node) {
   add('Kinder', String(node.child_count || 0));
   add('Erstellt', `${formatDate(node.created_at)} von ${node.created_by || '—'}`);
   add('Geändert', `${formatDate(node.updated_at)} von ${node.updated_by || '—'}`);
+  add('Deine Rechte', nodePerm(node.id));
   if (node.content_hash) add('Inhalt', node.content_hash, 'mono');
   if (node.bookmark?.url) add('URL', node.bookmark.url, 'mono');
   if (node.bookmark?.checked_at) add('Geprüft', formatDate(node.bookmark.checked_at));
@@ -1175,6 +1233,13 @@ function renderInspector(body, node) {
     const dlBtn = makeEl('a', { class: 'btn ghost', href: `/api/v1/s/${state.spaceId}/nodes/${node.id}/content?download=1`, text: 'Herunterladen' });
     dlBtn.style.marginTop = '12px';
     body.append(dlBtn);
+  }
+  const isRoot = !node.parent_id || node.parent_id === ZERO_UUID;
+  if (isRoot && canAdminNode(node.id)) {
+    const rightsBtn = makeEl('button', { class: 'btn ghost', type: 'button', text: 'Rechte verwalten' });
+    rightsBtn.style.marginTop = '12px';
+    rightsBtn.addEventListener('click', () => openRightsPanel(node.id));
+    body.append(rightsBtn);
   }
   if (isAuthed()) {
     const react = makeEl('div', { class: 'md-tools' });
@@ -1190,7 +1255,8 @@ function renderInspector(body, node) {
 }
 
 function renderMarkdownStage(body, node) {
-  if (state.editingMarkdown && isAuthed()) {
+  const editable = isAuthed() && canModifyNode(node.id);
+  if (state.editingMarkdown && editable) {
     const wrap = makeEl('div', { class: 'md-editor' });
     const tools = makeEl('div', { class: 'md-tools' });
     const preview = makeEl('div', { class: 'md-preview md-view' });
@@ -1243,7 +1309,7 @@ function renderMarkdownStage(body, node) {
     view.innerHTML = renderMarkdown(text);
     body.append(view);
   }
-  if (isAuthed()) {
+  if (editable) {
     const tools = makeEl('div', { class: 'md-tools' });
     tools.style.marginTop = '14px';
     const edit = makeEl('button', { class: 'btn primary', type: 'button', text: 'Bearbeiten' });
@@ -1257,7 +1323,7 @@ function renderMarkdownStage(body, node) {
     tools.append(edit);
     body.append(tools);
   } else {
-    const hint = makeEl('p', { class: 'stage-empty', text: 'Nur lesend – zum Bearbeiten anmelden.' });
+    const hint = makeEl('p', { class: 'stage-empty', text: isAuthed() ? 'Nur Leserechte in diesem Bereich.' : 'Nur lesend – zum Bearbeiten anmelden.' });
     hint.style.marginTop = '14px';
     body.append(hint);
   }
@@ -1289,6 +1355,7 @@ async function saveMarkdownNow(nodeId, text, status, opts = {}) {
   const timer = state.mdSaveTimers.get(nodeId);
   if (timer) { clearTimeout(timer); state.mdSaveTimers.delete(nodeId); }
   if (!isAuthed()) { openLogin('Zum Speichern anmelden'); return; }
+  if (!canModifyNode(nodeId)) { updateSaveStatus(status, 'Nur Leserechte in diesem Bereich'); toast('Nur Leserechte in diesem Bereich.', { type: 'error' }); return; }
   const node = state.nodes.get(nodeId);
   if (!node) return;
   const prevText = getNodeMarkdown(node);
@@ -1337,7 +1404,7 @@ function renderFileStage(body, node, label) {
   const tools = makeEl('div', { class: 'md-tools' });
   tools.append(makeEl('a', { class: 'btn primary', href: `/api/v1/s/${state.spaceId}/nodes/${node.id}/content?download=1`, text: 'Herunterladen' }));
   tools.append(makeEl('a', { class: 'btn ghost', href: `/api/v1/s/${state.spaceId}/nodes/${node.id}/content?inline=1`, target: '_blank', rel: 'noopener noreferrer', text: 'Öffnen' }));
-  if (isAuthed()) {
+  if (isAuthed() && canModifyNode(node.id)) {
     const upload = makeEl('button', { class: 'btn ghost', type: 'button', text: 'Datei ersetzen' });
     const input = makeEl('input', { type: 'file', hidden: true });
     input.addEventListener('change', async () => {
@@ -1364,7 +1431,7 @@ function renderPlainStage(body, node) {
   }
   const p = makeEl('p', { class: 'stage-empty', text: 'Dieser Knoten hat noch keinen Inhalt.' });
   body.append(p);
-  if (isAuthed()) {
+  if (isAuthed() && canModifyNode(node.id)) {
     const tools = makeEl('div', { class: 'md-tools' });
     tools.style.marginTop = '12px';
     const note = makeEl('button', { class: 'btn primary', type: 'button', text: 'Notiz schreiben' });
@@ -1402,7 +1469,7 @@ function renderBookmarkStage(body, node) {
     open.style.alignSelf = 'flex-start';
     wrap.append(open);
   }
-  if (isAuthed()) {
+  if (isAuthed() && canModifyNode(node.id)) {
     const favRow = makeEl('div', { class: 'md-tools' });
     const fileInput = makeEl('input', { type: 'file', accept: 'image/png,image/jpeg,image/gif,image/webp,image/svg+xml,image/x-icon', hidden: true });
     const uploadBtn = makeEl('button', { class: 'btn ghost', type: 'button', text: favHash ? 'Favicon ersetzen' : 'Favicon hochladen' });
@@ -1464,7 +1531,7 @@ function renderBookmarkStage(body, node) {
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveUrl(); });
     wrap.append(label, input, save);
   } else {
-    wrap.append(makeEl('p', { class: 'stage-empty', text: 'Nur lesend – zum Bearbeiten anmelden.' }));
+    wrap.append(makeEl('p', { class: 'stage-empty', text: isAuthed() ? 'Nur Leserechte in diesem Bereich.' : 'Nur lesend – zum Bearbeiten anmelden.' }));
   }
   body.append(wrap);
 }
@@ -1495,6 +1562,7 @@ async function updateNodeField(nodeId, field, value) {
   const oldVal = node[field] || '';
   if (oldVal === value) return;
   if (!isAuthed()) { openLogin('Zum Bearbeiten anmelden'); renderStage(); return; }
+  if (!canModifyNode(nodeId)) { toast('Nur Leserechte in diesem Bereich.', { type: 'error' }); renderStage(); return; }
   const body = field === 'title' ? { title: value } : field === 'subtitle' ? { subtitle: value } : {};
   markPending(nodeId);
   node[field] = value;
@@ -1519,12 +1587,14 @@ async function updateNodeField(nodeId, field, value) {
 function handleActionError(e, fallback, revert) {
   if (revert) revert();
   if (e instanceof AuthError) { openLogin(); return; }
+  if (e instanceof APIError && e.status === 403) { toast('Keine Berechtigung für diese Aktion.', { type: 'error' }); return; }
   if (e instanceof APIError && e.status === 429) { toast('Zu viele Anfragen – bitte kurz warten.', { type: 'error' }); return; }
   toast(e.message || fallback, { type: 'error' });
 }
 
 async function deleteNode(nodeId) {
   if (!isAuthed()) { openLogin('Zum Löschen anmelden'); return; }
+  if (!canAdminNode(nodeId)) { toast('Zum Löschen sind Admin-Rechte erforderlich.', { type: 'error' }); return; }
   const node = state.nodes.get(nodeId);
   if (!node) return;
   let count = 1;
@@ -1585,6 +1655,20 @@ async function moveNode(nodeId, parentId, pos) {
   if (!isAuthed()) { openLogin('Zum Verschieben anmelden'); return; }
   const oldParent = node.parent_id === ZERO_UUID ? '' : node.parent_id;
   if (oldParent === (parentId || '') && !pos) return;
+  const oldRoot = nodeRootId(nodeId);
+  const newRoot = parentId ? nodeRootId(parentId) : null;
+  let allowed = false;
+  if (!node.parent_id || node.parent_id === ZERO_UUID) {
+    if (!parentId) allowed = canModifyNode(nodeId);
+    else allowed = canAdminNode(nodeId) && !!newRoot && canModifyNode(parentId);
+  } else if (!parentId) {
+    allowed = canAdminNode(nodeId);
+  } else if (newRoot === oldRoot) {
+    allowed = canModifyNode(nodeId);
+  } else {
+    allowed = canAdminNode(nodeId) && canModifyNode(parentId);
+  }
+  if (!allowed) { toast('Keine Berechtigung für diese Verschiebung.', { type: 'error' }); return; }
   const backup = { parent: oldParent, pos: node.pos };
   markPending(nodeId);
   node.parent_id = parentId || ZERO_UUID;
@@ -1658,9 +1742,13 @@ function startDraft(worldX = 0, worldY = 0, opts = {}) {
     openLogin('Zum Erstellen anmelden');
     return;
   }
+  let parentId = opts.parentId !== undefined ? opts.parentId : (state.focusId || '');
+  if (!canCreateUnder(parentId)) {
+    if (opts.parentId === undefined) parentId = '';
+    else { toast('Nur Leserechte in diesem Bereich.', { type: 'error' }); return; }
+  }
   cancelDraft();
   const layer = $('draft-layer');
-  const parentId = opts.parentId !== undefined ? opts.parentId : (state.focusId || '');
   let screen;
   if (opts.clientX !== undefined) screen = { x: opts.clientX, y: opts.clientY };
   else if (opts.clientY !== undefined) screen = { x: opts.clientX, y: opts.clientY };
@@ -1708,6 +1796,7 @@ async function commitDraft() {
 
 async function createNode({ parentId = '', title, subtitle = '', kind = 2, pos = 0, url = '', markdown = undefined, text = undefined }, opts = {}) {
   if (!isAuthed()) { openLogin('Zum Erstellen anmelden'); return null; }
+  if (!canCreateUnder(parentId)) { toast('Nur Leserechte in diesem Bereich.', { type: 'error' }); return null; }
   if (!title || !title.trim()) title = 'Neuer Knoten';
   const reqSpace = state.spaceId;
   const tempId = crypto.randomUUID();
@@ -1779,6 +1868,7 @@ async function createNode({ parentId = '', title, subtitle = '', kind = 2, pos =
 async function createNodeWithUndo(payload) {
   const node = await createNode(payload);
   if (!node) return null;
+  if (!canAdminNode(node.id)) return node;
   pushUndo(`„${node.title}“ erstellt`, async () => {
     const res = await api(`/api/v1/s/${state.spaceId}/nodes/${node.id}`, { method: 'DELETE' });
     removeSubtreeLocal(node.id);
@@ -1910,6 +2000,7 @@ async function uploadFileWithProgress(file, parentId) {
 
 async function uploadFiles(files, parentId = '') {
   if (!isAuthed()) { openLogin('Zum Hochladen anmelden'); return; }
+  if (!canCreateUnder(parentId)) { toast('Nur Leserechte in diesem Bereich.', { type: 'error' }); return; }
   let ok = 0;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
@@ -2101,6 +2192,7 @@ function paletteActions() {
   actions.push({ icon: '✦', title: state.showCrew ? 'Crew ausblenden' : 'Crew einblenden', sub: 'NOVA, ORBIT, ATLAS', run: () => toggleCrew() });
   actions.push({ icon: '◐', title: 'Render-Qualität wechseln', sub: tierLabel(), run: () => cycleTier() });
   actions.push({ icon: '◐', title: `Design wechseln (${themeLabel()})`, sub: 'System, Dunkel, Hell', run: () => cycleTheme() });
+  actions.push({ icon: '☰', title: 'Listen verwalten', sub: 'Öffentliche Benutzerlisten', run: () => openListsPanel() });
   if (state.agentEnabled) actions.push({ icon: '?', title: 'Mindspace fragen', sub: 'ATLAS', run: () => openAsk() });
   if (state.follow) actions.push({ icon: '⏹', title: 'Folgen beenden', sub: state.follow, run: () => detachFollow() });
   if (isAuthed()) {
@@ -2655,6 +2747,234 @@ function renderAskDone(entry, answer, cites, full, chunk) {
   }
 }
 
+
+// ---------- rights / public lists ----------
+
+async function fetchLists() {
+  const data = await api('/api/v1/lists');
+  state.lists = data.lists || [];
+  return state.lists;
+}
+
+function parsePrincipal(p) {
+  if (p === 'authenticated') return { type: 'authenticated', value: '' };
+  if (typeof p === 'string' && p.startsWith('user:')) return { type: 'user', value: p.slice(5) };
+  if (typeof p === 'string' && p.startsWith('list:')) return { type: 'list', value: p.slice(5) };
+  return { type: 'public', value: '' };
+}
+
+function aclRowElement(principal, permission) {
+  const parsed = parsePrincipal(principal);
+  const row = makeEl('div', { class: 'acl-row' });
+  const typeSel = makeEl('select', { class: 'input', 'aria-label': 'Berechtigungsart' });
+  for (const [v, l] of [['public', 'Öffentlich (alle)'], ['authenticated', 'Angemeldet (alle)'], ['user', 'Benutzer'], ['list', 'Liste']]) {
+    typeSel.append(makeEl('option', { value: v, text: l }));
+  }
+  const valueWrap = makeEl('span', { class: 'acl-value' });
+  let emailInput = null;
+  let listPicker = null;
+  const buildValue = (type) => {
+    valueWrap.replaceChildren();
+    emailInput = null;
+    listPicker = null;
+    if (type === 'user') {
+      emailInput = makeEl('input', { class: 'input', type: 'email', placeholder: 'name@example.com', 'aria-label': 'E-Mail' });
+      emailInput.value = parsed.value || '';
+      valueWrap.append(emailInput);
+    } else if (type === 'list') {
+      listPicker = makeEl('select', { class: 'input', 'aria-label': 'Liste' });
+      let found = false;
+      const current = parsed.value || '';
+      for (const l of state.lists) {
+        const opt = makeEl('option', { value: l.id, text: `${l.name} (${(l.members || []).length})` });
+        if (current && l.id === current) { opt.selected = true; found = true; }
+        listPicker.append(opt);
+      }
+      if (current && !found) {
+        const opt = makeEl('option', { value: current, text: `Gelöschte Liste ${current.slice(0, 8)}…` });
+        opt.selected = true;
+        listPicker.append(opt);
+      }
+      if (!listPicker.children.length) listPicker.append(makeEl('option', { value: '', text: 'Keine Listen vorhanden' }));
+      valueWrap.append(listPicker);
+    } else {
+      valueWrap.append(makeEl('span', { class: 'kind-label', text: type === 'public' ? 'gilt für alle, auch anonym' : 'gilt für jede Anmeldung' }));
+    }
+  };
+  typeSel.value = parsed.type;
+  typeSel.addEventListener('change', () => { parsed.value = ''; buildValue(typeSel.value); });
+  buildValue(parsed.type);
+  const permSel = makeEl('select', { class: 'input', 'aria-label': 'Stufe' });
+  for (const [v, l] of [['view', 'Lesen (view)'], ['modify', 'Bearbeiten (modify)'], ['admin', 'Admin (admin)']]) {
+    permSel.append(makeEl('option', { value: v, text: l }));
+  }
+  permSel.value = permission || 'view';
+  const rm = makeEl('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Berechtigung entfernen', text: '✕' });
+  rm.addEventListener('click', () => row.remove());
+  row.append(typeSel, valueWrap, permSel, rm);
+  row._collect = () => {
+    const type = typeSel.value;
+    let p = type;
+    if (type === 'user') {
+      const email = (emailInput?.value || '').trim().toLowerCase();
+      if (!email) return null;
+      p = 'user:' + email;
+    } else if (type === 'list') {
+      const id = (listPicker?.value || '').trim();
+      if (!id) return null;
+      p = 'list:' + id;
+    }
+    return { principal: p, permission: permSel.value };
+  };
+  return row;
+}
+
+async function openRightsPanel(rootId) {
+  if (!isAuthed()) { openLogin('Zum Verwalten der Rechte anmelden'); return; }
+  const overlay = $('rights-panel');
+  overlay.hidden = false;
+  showModal(overlay, $('rights-close'));
+  const body = $('rights-body');
+  const node = state.nodes.get(rootId);
+  $('rights-root-name').textContent = node?.title || '';
+  body.replaceChildren(makeEl('p', { class: 'stage-empty', text: 'Lade Rechte …' }));
+  try {
+    const [acl] = await Promise.all([
+      api(`/api/v1/s/${state.spaceId}/nodes/${rootId}/acl`),
+      fetchLists().catch(() => state.lists),
+    ]);
+    body.replaceChildren();
+    body.dataset.rootId = rootId;
+    const hint = makeEl('p', { class: 'stage-empty', text: 'Nur Wurzeln tragen Rechte. Alle Nachfahren erben diese Regeln. Leere Liste bedeutet: nur globale Admins.' });
+    const rows = makeEl('div', { class: 'acl-rows' });
+    for (const e of acl.entries || []) rows.append(aclRowElement(e.principal, e.permission));
+    body.append(hint, rows);
+    body._rows = rows;
+  } catch (e) {
+    body.replaceChildren(makeEl('p', { class: 'stage-error', text: blockedMessage(e) }));
+  }
+}
+
+function addRightsRow() {
+  const body = $('rights-body');
+  if (!body._rows) return;
+  body._rows.append(aclRowElement('public', 'view'));
+}
+
+async function saveACL() {
+  const body = $('rights-body');
+  const rootId = body.dataset.rootId;
+  if (!rootId || !body._rows) return;
+  const entries = [];
+  for (const row of body._rows.querySelectorAll('.acl-row')) {
+    const e = row._collect ? row._collect() : null;
+    if (!e) { toast('Bitte alle Felder ausfüllen.', { type: 'error' }); return; }
+    entries.push(e);
+  }
+  try {
+    await api(`/api/v1/s/${state.spaceId}/nodes/${rootId}/acl`, { method: 'PUT', json: { entries } });
+    toast('Rechte gespeichert', { type: 'success' });
+    $('rights-panel').hidden = true;
+    restoreModalFocus();
+    scheduleSnapshotReload();
+  } catch (e) { handleActionError(e, 'Rechte konnten nicht gespeichert werden'); }
+}
+
+function blockedMessage(e) {
+  if (e instanceof AuthError) { openLogin(); return 'Anmeldung erforderlich.'; }
+  if (e instanceof APIError && e.status === 403) return 'Keine Berechtigung.';
+  if (e instanceof APIError && e.status === 404) return 'Nicht gefunden oder nicht sichtbar.';
+  return e.message || String(e);
+}
+
+async function openListsPanel() {
+  const overlay = $('lists-panel');
+  overlay.hidden = false;
+  showModal(overlay, $('lists-close'));
+  await loadListsPanel();
+}
+
+async function loadListsPanel() {
+  const body = $('lists-body');
+  body.replaceChildren(makeEl('p', { class: 'stage-empty', text: 'Lade Listen …' }));
+  try {
+    await fetchLists();
+    renderListsPanel();
+  } catch (e) {
+    body.replaceChildren(makeEl('p', { class: 'stage-error', text: blockedMessage(e) }));
+  }
+}
+
+function renderListsPanel() {
+  const body = $('lists-body');
+  body.replaceChildren();
+  if (!state.lists.length) {
+    body.append(makeEl('p', { class: 'stage-empty', text: 'Noch keine öffentlichen Listen.' }));
+  }
+  for (const list of state.lists) {
+    const row = makeEl('div', { class: 'list-item' });
+    const main = makeEl('div', { class: 'item-main' });
+    main.append(makeEl('div', { class: 'item-title', text: list.name }));
+    main.append(makeEl('div', { class: 'item-sub', text: `${(list.members || []).length} Mitglieder · erstellt von ${list.created_by || '—'}` }));
+    if (list.members?.length) {
+      main.append(makeEl('div', { class: 'list-members', text: list.members.join(', ') }));
+    }
+    row.append(main);
+    const own = isAuthed() && (state.auth.admin || state.auth.session?.email === list.created_by);
+    if (own) {
+      const actions = makeEl('div', { class: 'trash-actions' });
+      const edit = makeEl('button', { class: 'btn ghost', type: 'button', text: 'Bearbeiten' });
+      edit.addEventListener('click', () => openListEditor(list));
+      const del = makeEl('button', { class: 'btn danger', type: 'button', text: 'Löschen' });
+      del.addEventListener('click', () => deleteList(list));
+      actions.append(edit, del);
+      row.append(actions);
+    }
+    body.append(row);
+  }
+  const newBtn = $('lists-new');
+  newBtn.disabled = !isAuthed();
+  if (!isAuthed()) body.append(makeEl('p', { class: 'stage-empty', text: 'Anmelden, um öffentliche Listen zu erstellen oder zu ändern.' }));
+}
+
+function openListEditor(existing = null) {
+  if (!isAuthed()) { openLogin('Zum Bearbeiten von Listen anmelden'); return; }
+  const body = $('lists-body');
+  body.replaceChildren();
+  const form = makeEl('div', { class: 'list-editor' });
+  const name = makeEl('input', { class: 'input', type: 'text', maxlength: '128', placeholder: 'Listenname', 'aria-label': 'Listenname' });
+  name.value = existing?.name || '';
+  const members = makeEl('textarea', { class: 'input', rows: '4', placeholder: 'E-Mails, kommagetrennt oder eine pro Zeile', 'aria-label': 'Mitglieder' });
+  members.value = (existing?.members || []).join('\n');
+  const actions = makeEl('div', { class: 'md-tools' });
+  const save = makeEl('button', { class: 'btn primary', type: 'button', text: existing ? 'Speichern' : 'Erstellen' });
+  const cancel = makeEl('button', { class: 'btn ghost', type: 'button', text: 'Abbrechen' });
+  save.addEventListener('click', async () => {
+    const payload = { name: name.value.trim(), members: members.value.split(/[\s,;]+/).map((v) => v.trim()).filter(Boolean) };
+    try {
+      if (existing) await api(`/api/v1/lists/${existing.id}`, { method: 'PATCH', json: payload });
+      else await api('/api/v1/lists', { method: 'POST', json: payload });
+      toast('Liste gespeichert', { type: 'success' });
+      await loadListsPanel();
+    } catch (e) { handleActionError(e, 'Liste konnte nicht gespeichert werden'); }
+  });
+  cancel.addEventListener('click', () => loadListsPanel());
+  actions.append(save, cancel);
+  form.append(name, members, actions);
+  body.append(form);
+}
+
+async function deleteList(list) {
+  if (!isAuthed()) { openLogin(); return; }
+  const ok = await confirmDialog('Liste löschen?', `„${list.name}“ wird entfernt; ACL-Regeln, die diese Liste nutzen, verlieren ihre Wirkung.`, 'Liste löschen');
+  if (!ok) return;
+  try {
+    await api(`/api/v1/lists/${list.id}`, { method: 'DELETE' });
+    toast('Liste gelöscht', { type: 'info' });
+    await loadListsPanel();
+  } catch (e) { handleActionError(e, 'Liste konnte nicht gelöscht werden'); }
+}
+
 // ---------- admin / system ----------
 
 function openSystemStatus() {
@@ -2747,7 +3067,7 @@ function closeConfirm(result) {
 }
 
 function topOpenOverlay() {
-  for (const id of ['confirm-dialog', 'admin-panel', 'ask-panel', 'trash-panel', 'atlas', 'palette']) {
+  for (const id of ['confirm-dialog', 'admin-panel', 'rights-panel', 'lists-panel', 'ask-panel', 'trash-panel', 'atlas', 'palette']) {
     const el = $(id);
     if (el && !el.hidden) return el;
   }
@@ -2762,6 +3082,8 @@ function closeOverlayEl(el) {
   if (el.id === 'trash-panel') { el.hidden = true; restoreModalFocus(); return; }
   if (el.id === 'ask-panel') { closeAsk(); return; }
   if (el.id === 'admin-panel') { el.hidden = true; restoreModalFocus(); return; }
+  if (el.id === 'rights-panel') { el.hidden = true; restoreModalFocus(); return; }
+  if (el.id === 'lists-panel') { el.hidden = true; restoreModalFocus(); return; }
 }
 
 function trapFocus(e) {
@@ -3131,6 +3453,14 @@ function bindEvents() {
     input.value = '';
     submitAsk(q);
   });
+
+  $('rights-close').addEventListener('click', () => { $('rights-panel').hidden = true; restoreModalFocus(); });
+  $('rights-panel').addEventListener('mousedown', (e) => { if (e.target === $('rights-panel')) { $('rights-panel').hidden = true; restoreModalFocus(); } });
+  $('rights-add').addEventListener('click', addRightsRow);
+  $('rights-save').addEventListener('click', saveACL);
+  $('lists-close').addEventListener('click', () => { $('lists-panel').hidden = true; restoreModalFocus(); });
+  $('lists-panel').addEventListener('mousedown', (e) => { if (e.target === $('lists-panel')) { $('lists-panel').hidden = true; restoreModalFocus(); } });
+  $('lists-new').addEventListener('click', () => openListEditor(null));
 
   $('admin-close').addEventListener('click', () => { $('admin-panel').hidden = true; restoreModalFocus(); });
   $('admin-panel').addEventListener('mousedown', (e) => { if (e.target === $('admin-panel')) { $('admin-panel').hidden = true; restoreModalFocus(); } });

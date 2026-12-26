@@ -10,9 +10,12 @@ Sections, added in this order as each was designed and built: 1 Storage, 2 WebUI
 All sections are built and marked **[set]** below; concrete endpoint and AI details
 are summarized in §4 and §6 and in `README.md`.
 
-Reading is public and barrier-free without authentication. Login (OIDC / Authelia) is
-only needed to create or modify; the login entry is a small control in the top-right
-HUD corner.
+Reading is public and barrier-free by default (every root is seeded with
+`public=view`, `authenticated=modify`, creator `admin`). OIDC / Authelia login is
+needed to create or modify; per-root ACLs can restrict `view`, `modify` or `admin` to
+`public`, `authenticated`, a specific user or a public user list. Only root nodes hold
+ACLs; every descendant inherits the root's requirement. The login entry is a small
+control in the top-right HUD corner.
 
 ## 1. Storage layer
 
@@ -212,14 +215,45 @@ CREATE TABLE trash (                -- deleted subtree snapshot, see 1.9
   pos        INTEGER NOT NULL,
   deleted_at INTEGER NOT NULL,
   deleted_by TEXT NOT NULL,
-  payload    BLOB NOT NULL          -- zstd-compressed JSON subtree and bookmarks
+  payload    BLOB NOT NULL          -- zstd-compressed JSON subtree, bookmarks and governing root ACL
 ) STRICT;
 CREATE INDEX trash_space ON trash(space_id, deleted_at);
+
+CREATE TABLE user_lists (           -- public visible user lists, see 1.12
+  id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+  name       TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 128),
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX user_lists_name ON user_lists(name COLLATE NOCASE);
+
+CREATE TABLE user_list_members (
+  list_id BLOB NOT NULL REFERENCES user_lists(id) ON DELETE CASCADE,
+  email   TEXT NOT NULL CHECK (length(email) BETWEEN 3 AND 320),
+  PRIMARY KEY (list_id, email)
+) STRICT;
+
+CREATE TABLE node_acl (             -- only root nodes, see 1.12
+  node_id    BLOB NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  principal  TEXT NOT NULL,         -- public | authenticated | user:<email> | list:<uuid>
+  permission INTEGER NOT NULL CHECK (permission BETWEEN 1 AND 3), -- 1 view, 2 modify, 3 admin
+  granted_by TEXT NOT NULL,
+  granted_at INTEGER NOT NULL,
+  PRIMARY KEY (node_id, principal)
+) STRICT;
 ```
+
+Triggers reject `node_acl` rows on missing or non-root nodes; the writer also enforces
+the root-only invariant when a node is promoted or demoted.
 
 Migration v4 replaces the former `nodes.index_text` BLOB with the `has_index_text`
 flag; existing text is not migrated into idx files (no backward-compatible file
-migration, old databases start fresh).
+migration, old databases start fresh). Migration v5 backfills the default ACL on
+existing roots (`public=view`, `authenticated=modify`, creator `admin` when the
+creator is a user email) and writes the equivalent ACL snapshot into legacy trash
+payloads that predate the `acl` field.
 
 Go types (`internal/store`):
 
@@ -248,6 +282,21 @@ type Node struct {
     CreatedBy, UpdatedBy                string
 }
 type Bookmark struct{ URL string; CheckedAt time.Time; Favicon Sum }
+
+type Permission uint8 // 0 none, 1 view, 2 modify, 3 admin
+type ACLEntry struct {
+    Principal  string // public | authenticated | user:<email> | list:<uuid>
+    Permission Permission
+    GrantedBy  string
+    GrantedAt  time.Time
+}
+type UserList struct {
+    ID        uuid.UUID
+    Name      string
+    Members   []string
+    CreatedAt, UpdatedAt time.Time
+    CreatedBy, UpdatedBy string
+}
 ```
 
 Rules the schema enforces by itself:
@@ -382,6 +431,55 @@ Delete is recoverable by default:
   Favicon endpoints: public `GET /nodes/{node}/favicon`, authenticated `POST` upload and
   `POST .../favicon/fetch`.
 
+### 1.12 Rights, ACLs and user lists [set]
+
+Three monotonic levels: `view` (read the subtree: snapshot, node, content, favicon,
+search, Atlas context, SSE), `modify` (add children, edit fields/content, upload,
+favicon, move within a root) and `admin` (replace the root ACL, delete, restore, purge,
+change root boundaries). Roles/principals: `public` (everyone, including anonymous),
+`authenticated` (any valid session), `user:<email>` (normalized lowercase address) and
+`list:<uuid>` (member of a user list). Effective permission is the maximum matching
+grant; the `OIDC_ADMIN_GROUP` session is implicitly `admin` everywhere. `system` is an
+internal actor for background enrichment and bypasses user checks.
+
+- **Root-only inheritance**: ACL rows exist only for root nodes (`parent_id IS NULL`).
+  Every descendant's effective permission is evaluated against its root; leaf nodes
+  never carry separate rows. `store.Image` loads ACL rows with the nodes; permission
+  evaluation also uses the store's in-memory list snapshot.
+- **Default ACL**: a new root is created with `public=view`, `authenticated=modify` and
+  `user:<creator>=admin` (skipped for `system`). Migration v5 applies the same to
+  existing roots. An explicit empty ACL grants nothing (only the global admin group);
+  there is no implicit public fallback once rows were written.
+- **User lists**: globally visible (public `GET /api/v1/lists[ /{list}]`, members and
+  creator included); any authenticated user can create one; only its creator or a
+  global admin may update/delete it. Names are unique case-insensitively; members are
+  validated, lowercased and deduped. Deleting a list removes ACL rows that referenced
+  it and publishes `acl.changed` for the affected roots. Lists are stored in SQLite,
+  cached in an immutable in-memory snapshot swapped after commit (like §1.3).
+- **Mutations** (server pre-check for clean errors + writer check inside the same
+  transaction as the change):
+  - create/add child: `modify` on the parent's root; creating a root only needs a
+    session and seeds the default ACL;
+  - update/content/favicon/upload: `modify` on the node's root;
+  - move within one root / reorder roots: `modify` on that root; cross-root move:
+    `admin` on the source root and `modify` on the destination root; promoting a child
+    to a root requires `admin` on the source root and copies the source ACL; demoting a
+    root under another node requires `admin` on both involved roots and drops its ACL;
+  - delete: `admin`; trash payload stores the governing root ACL snapshot;
+  - restore/purge/empty trash: `admin` on the stored ACL (plus `admin` on the target
+    root when restoring under a parent); restoring as a root restores the saved ACL;
+  - replace ACL: `admin` on that root; entries are validated (known permissions/
+    principals, existing list for `list:`) and replaced atomically.
+- **Read filtering**: snapshot, node/content/favicon, search, Atlas context, space
+  counts and trash list only expose roots with `view`; unauthorized node reads return
+  404. The snapshot meta carries `permissions` for the requester's visible roots so the
+  UI can gate controls. SSE events carry their root internally and are filtered for
+  every live subscriber and every ring replay; global `acl.changed` / `list.changed`
+  events make clients refetch the filtered snapshot.
+- **Events**: ACL replacement and list deletion emit `acl.changed` (`root_id`); list
+  create/update/delete emit `list.changed` across spaces. Both are published after the
+  commit and image/list swap.
+
 ## 2. WebUI — Mission Control // Crew-Assisted Observatory [set]
 
 ### 2.1 One idea
@@ -430,11 +528,13 @@ adds live presence, grounded AI and a recoverable trash.
 
 ### 2.3 Access, login and session
 
-**Public read, barrier-free.** Every read path works without authentication and
-without a login wall: scene load, space snapshot, SSE change stream, node content,
-search, Atlas and downloads. The scene renders immediately for anonymous visitors;
-`/api/auth/me` is checked asynchronously only to update the HUD corner. Anonymous
-visitors can pan, zoom, focus, read content, search and follow the live view.
+**Public read by default, barrier-free.** Every root with the default `public=view`
+grant keeps every read path open without authentication and without a login wall:
+scene load, space snapshot, SSE change stream, node content, search, Atlas and
+downloads. Roots whose ACL removes `public=view` are hidden from unauthorized
+snapshots, search, content and SSE (1.12). The scene renders immediately for anonymous
+visitors; `/api/auth/me` is checked asynchronously only to update the HUD corner.
+Anonymous visitors can pan, zoom, focus, read content, search and follow the live view.
 
 **Corner login.** A small control sits in the top-right HUD corner:
 
@@ -446,9 +546,15 @@ visitors can pan, zoom, focus, read content, search and follow the live view.
 - Creating, modifying, moving, uploading, restoring, deleting or sending presence
   requires login. If an anonymous user attempts a write, the action is not optimistically
   applied; the login popover opens and the intended target/draft is preserved.
+- Rights are per root (1.12): `modify` unlocks add/edit/move/upload controls; `admin`
+  unlocks delete/restore and the root ACL editor; `view` keeps content read-only. The UI
+  derives controls from the snapshot's `permissions` map and the inspector offers
+  „Rechte" on roots for admins.
 - Authenticated: the corner control becomes the avatar/name chip with a menu
-  („Abmelden", admin actions for `OIDC_ADMIN_GROUP`). Logout drops write rights and
-  presence; public reading continues seamlessly.
+  („Listen verwalten", „Abmelden", admin actions for `OIDC_ADMIN_GROUP`). Lists are
+  publicly readable and any authenticated user can create one; the ACL editor assigns
+  `public`, `authenticated`, specific users or lists to `view`/`modify`/`admin`. Logout
+  drops write rights and presence; public reading continues seamlessly.
 
 The session is an absolute 21 days from login: HttpOnly, Secure, SameSite=Lax signed
 cookie (HMAC-signed), OIDC callback `/api/auth/callback`, state/nonce validated
@@ -701,13 +807,14 @@ measurements from the Lite tier.
 
 ### 3.1 Mind-spaces
 
-A mind-space is one tree with up to 255 roots, shared by many users at once. Every
-space is **publicly readable without authentication**; creating or modifying nodes,
-trash restore/purge, uploads and presence require an authenticated session (2.3, §5).
-The application holds any number of spaces in one database (1.6); each space has its
-own RAM image, change-event sequence and subscriber hub. URLs carry the space:
-`/s/{space}`; focus deep links are `/s/{space}/n/{node}`. Creating and naming spaces
-is an admin action (§5).
+A mind-space is one tree with up to 255 roots, shared by many users at once. Default
+roots are **publicly readable without authentication**; per-root ACLs (1.12) can
+restrict `view`, `modify` or `admin` to public, authenticated users, specific users or
+lists. Writes require a session plus the matching root permission; space creation/
+renaming remains an `OIDC_ADMIN_GROUP` action (§5). The application holds any number
+of spaces in one database (1.6); each space has its own RAM image, change-event
+sequence and subscriber hub. URLs carry the space: `/s/{space}`; focus deep links are
+`/s/{space}/n/{node}`.
 
 ### 3.2 Server push: SSE
 
@@ -744,17 +851,23 @@ across tabs.
 
 Events: `hello` (you or anonymous, users online, current `seq`), `node.upsert` (whole
 node after server normalization, including affected parents and shifted siblings),
-`node.delete`, `space.rename`, `trash.*`, `presence`, `presence.leave`, `reset`. The stream itself is public for anonymous
-readers; authenticated subscribers additionally see presence. **Presence is
-ephemeral**: view, selection, live cursor position, laser/reactions of authenticated
-users, sent at most ~20 Hz while moving, relayed latest-wins, never stored, never
-replayed; a client silent for 30 s is shown as gone. On session expiry/logout the
-client leaves presence and continues reading anonymously.
+`node.delete`, `space.rename`, `trash.*`, `acl.changed`, `list.changed`, `presence`,
+`presence.leave`, `reset`. Node events are tagged with their root internally and the
+hub filters live broadcast and ring replay per subscriber using the root `view`
+permission (1.12), so hidden roots never leak titles, URLs or hashes over SSE; global
+`acl.changed`/`list.changed` events tell every client to refetch the filtered snapshot.
+The stream itself is public for anonymous readers (default-public roots);
+authenticated subscribers additionally see presence. **Presence is ephemeral**: view,
+selection, live cursor position, laser/reactions of authenticated users, sent at most
+~20 Hz while moving, relayed latest-wins, never stored, never replayed; a client silent
+for 30 s is shown as gone. On session expiry/logout the client leaves presence and
+continues reading anonymously.
 
 ### 3.3 Writes and consistency
 
-1. Writes require a valid session; anonymous attempts are rejected before optimistic
-   application and open the login popover (2.3).
+1. Writes require a valid session and the required root permission (`modify` or
+   `admin`, 1.12); anonymous attempts and unauthorized actions are rejected before
+   optimistic application, and anonymous attempts open the login popover (2.3).
 2. The client applies its own change immediately and marks it pending.
 3. The write queue commits the batch and swaps the RAM image.
 4. The hub publishes `node.upsert`/`node.delete`/`trash.*` with the server's result
@@ -771,9 +884,10 @@ for editing without a central authority, and there is one here.
 
 ### 3.4 Snapshot, replay and scale
 
-On load the client reads `GET /api/v1/s/{space}` (public). The default response is a
-streamed gzip-compressed NDJSON snapshot: a header line with space metadata, auth
-state hint and `seq`, then nodes depth-first (plus bookmarks); `Accept:
+On load the client reads `GET /api/v1/s/{space}` (public for default roots). The
+default response is a streamed gzip-compressed NDJSON snapshot: a header line with
+space metadata, auth state hint, visible-root `permissions` and `seq`, then only nodes
+from roots the requester may `view`, depth-first (plus bookmarks); `Accept:
 application/json` returns one JSON object for small spaces. The header's `seq` seeds
 the stream via `?since={seq}` so no change is lost or applied twice.
 
@@ -794,29 +908,44 @@ slow subscriber is evicted, never waited for.
 
 Implemented under `/api/v1` (`internal/server`):
 
-- **Public reads**: `GET /api/v1/spaces`, `GET /api/v1/s/{space}` (gzip NDJSON stream
-  by default, JSON with `Accept: application/json`), `GET /api/v1/s/{space}/events?since={seq}`
-  (SSE with `Last-Event-ID` and 15 s heartbeat), `GET /api/v1/s/{space}/search?q=&kind=&creator=&from=&to=`,
+- **Public reads** (filtered to roots with `view`): `GET /api/v1/spaces`,
+  `GET /api/v1/s/{space}` (gzip NDJSON stream by default, JSON with
+  `Accept: application/json`; meta carries `permissions` for visible roots),
+  `GET /api/v1/s/{space}/events?since={seq}` (SSE with `Last-Event-ID`, 15 s heartbeat,
+  per-subscriber root filtering), `GET /api/v1/s/{space}/search?q=&kind=&creator=&from=&to=`,
   `GET /api/v1/s/{space}/nodes/{node}`, `GET /api/v1/s/{space}/nodes/{node}/content`
-  (safe download/inline headers, PDF CSP sandbox), `GET .../nodes/{node}/favicon`
-  (public cached favicon), `GET /api/v1/s/{space}/trash`.
-- **Authenticated writes** (session cookie + `X-Mindstore-CSRF: 1` + same-origin check):
-  `POST /api/v1/s/{space}/nodes`, `PATCH /api/v1/s/{space}/nodes/{node}`,
-  `PUT /api/v1/s/{space}/nodes/{node}/content`, `POST /api/v1/s/{space}/nodes/{node}/move`,
-  `DELETE /api/v1/s/{space}/nodes/{node}`, `POST /api/v1/s/{space}/upload`,
+  (safe download/inline headers, PDF CSP sandbox), `GET .../nodes/{node}/favicon`,
+  `GET /api/v1/s/{space}/trash` (view-filtered), `GET /api/v1/lists`,
+  `GET /api/v1/lists/{list}` (public user lists).
+- **Authenticated writes** (session cookie + `X-Mindstore-CSRF: 1` + same-origin check +
+  root `modify` unless noted): `POST /api/v1/s/{space}/nodes`,
+  `PATCH /api/v1/s/{space}/nodes/{node}`, `PUT /api/v1/s/{space}/nodes/{node}/content`,
+  `POST /api/v1/s/{space}/nodes/{node}/move`, `POST /api/v1/s/{space}/upload`,
+  `POST /api/v1/s/{space}/nodes/{node}/favicon`,
+  `POST /api/v1/s/{space}/nodes/{node}/favicon/fetch`,
+  `POST`/`DELETE /api/v1/s/{space}/presence`. `DELETE /api/v1/s/{space}/nodes/{node}`,
   `POST /api/v1/s/{space}/trash/{trash}/restore`, `DELETE /api/v1/s/{space}/trash/{trash}`,
-  `DELETE /api/v1/s/{space}/trash`, `POST`/`DELETE /api/v1/s/{space}/presence`.
+  `DELETE /api/v1/s/{space}/trash` require root `admin`.
+- **Rights and lists**: `GET /api/v1/s/{space}/nodes/{node}/acl` (root `admin`) returns
+  root entries; `PUT /api/v1/s/{space}/nodes/{node}/acl` (root `admin`, CSRF) replaces
+  them with `{entries:[{principal,permission}]}`; `POST /api/v1/lists` (any session +
+  CSRF), `PATCH`/`DELETE /api/v1/lists/{list}` (list creator or global admin).
 - **Admin**: `POST`/`PATCH /api/v1/spaces`, `GET /api/v1/admin/status`,
   `POST /api/v1/admin/maintenance`.
-- Error mapping: validation `400`, login required `401`, CSRF/admin `403`, missing `404`,
-  limit/conflict/cycle `409`, presence rate limit `429`, closed `503`.
+- Error mapping: validation `400`, login required `401`, CSRF/permission/admin `403`,
+  missing `404`, limit/conflict/cycle `409`, presence rate limit `429`, closed `503`.
+- **Permissions in snapshots**: meta/JSON includes `permissions: {root_id:
+  "view"|"modify"|"admin"}` for the requester; hidden roots/nodes/trash entries are
+  omitted and direct node/content/favicon reads of hidden roots return `404`.
 
 ## 5. Auth (OIDC) [set]
 
-- **Authorization**: anonymous = read-only (all GET read paths, SSE read stream, public
-  search/Atlas/downloads); authenticated = create/modify/move/upload/delete/restore and
-  presence; admin = create/rename spaces and destructive admin actions via
-  `OIDC_ADMIN_GROUP`.
+- **Authorization**: anonymous = read-only on roots with `public=view` (snapshot, SSE,
+  search/Atlas/downloads, lists) plus presence-free; authenticated = root-level
+  `modify` creates/edits/moves/uploads and presence; root `admin` changes ACLs and
+  deletes/restores/purges; global `OIDC_ADMIN_GROUP` is implicit `admin` everywhere and
+  creates/renames spaces and runs maintenance. Roles `public`, `authenticated`,
+  `user:<email>` and `list:<uuid>` are assigned per root ACL (1.12).
 - **Flow**: OIDC Authorization Code (state + nonce validated; PKCE supported/optional),
   callback `/api/auth/callback`, login entry `/api/auth/login`, logout
   `/api/auth/logout`, session probe `/api/auth/me`. Session cookie absolute 21 days,

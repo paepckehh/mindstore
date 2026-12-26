@@ -30,6 +30,10 @@ const (
 	OpIndexNode
 	OpDeleteIndex
 	OpResetIndex
+	OpSetACL
+	OpCreateList
+	OpUpdateList
+	OpDeleteList
 )
 
 type Op struct {
@@ -61,12 +65,17 @@ type Op struct {
 	TargetPos        uint16
 	SpaceID          uuid.UUID
 	Name             string
+	ActorAdmin       bool
+	ACL              []ACLEntry
+	ListID           uuid.UUID
+	Members          []string
 
 	ResultNode      *Node
 	ResultNodes     []*Node
 	ResultSpace     *Space
 	ResultTrashID   uuid.UUID
 	ResultTrashItem *TrashItem
+	ResultList      *UserList
 	ResultCount     int
 }
 
@@ -76,6 +85,7 @@ func (o *Op) resetResult() {
 	o.ResultSpace = nil
 	o.ResultTrashID = uuid.Nil
 	o.ResultTrashItem = nil
+	o.ResultList = nil
 	o.ResultCount = 0
 }
 
@@ -251,7 +261,8 @@ func (w *Writer) flush(batch []*request) {
 	changes, err := w.applyBatch(intents)
 	if err == nil {
 		affected := affectedSpaces(intents, changes)
-		if rerr := w.reloadAll(affected); rerr != nil {
+		rerr := w.reloadAll(affected, intents)
+		if rerr != nil {
 			slog.Error("store: reload image after commit failed", "error", rerr)
 			for _, r := range batch {
 				r.fut.resolve(rerr)
@@ -270,11 +281,12 @@ func (w *Writer) flush(batch []*request) {
 		opChanges, opErr := w.applyBatch([]*Op{r.op})
 		if opErr == nil {
 			affected := affectedSpaces([]*Op{r.op}, opChanges)
-			if rerr := w.reloadAll(affected); rerr != nil {
+			ops := []*Op{r.op}
+			if rerr := w.reloadAll(affected, ops); rerr != nil {
 				slog.Error("store: reload image after replay failed", "error", rerr)
 				opErr = rerr
 			} else {
-				publishChanges(w.st, []*Op{r.op}, opChanges)
+				publishChanges(w.st, ops, opChanges)
 			}
 		}
 		r.fut.resolve(opErr)
@@ -329,13 +341,28 @@ func (w *Writer) applyBatch(ops []*Op) ([]Change, error) {
 	return all, nil
 }
 
-func (w *Writer) reloadAll(spaces map[uuid.UUID]bool) error {
+func (w *Writer) reloadAll(spaces map[uuid.UUID]bool, ops []*Op) error {
+	if hasListOp(ops) {
+		if err := w.st.reloadLists(); err != nil {
+			return err
+		}
+	}
 	for sp := range spaces {
 		if err := w.st.reloadSpace(sp); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func hasListOp(ops []*Op) bool {
+	for _, op := range ops {
+		switch op.Type {
+		case OpCreateList, OpUpdateList, OpDeleteList:
+			return true
+		}
+	}
+	return false
 }
 
 func isIndexOp(t OpType) bool {
@@ -351,6 +378,9 @@ func affectedSpaces(ops []*Op, changes []Change) map[uuid.UUID]bool {
 		if op.Space != uuid.Nil {
 			out[op.Space] = true
 		}
+		if op.SpaceID != uuid.Nil {
+			out[op.SpaceID] = true
+		}
 		if op.ResultSpace != nil {
 			out[op.ResultSpace.ID] = true
 		}
@@ -365,6 +395,9 @@ func affectedSpaces(ops []*Op, changes []Change) map[uuid.UUID]bool {
 			}
 			if ch.Space != nil {
 				out[ch.Space.ID] = true
+			}
+			if ch.SpaceID != uuid.Nil {
+				out[ch.SpaceID] = true
 			}
 		}
 	}
@@ -382,6 +415,8 @@ func publishChanges(st *Store, ops []*Op, changes []Change) {
 			sp = ch.Space.ID
 		case len(ch.Nodes) > 0 && ch.Nodes[0] != nil:
 			sp = ch.Nodes[0].Space
+		case ch.SpaceID != uuid.Nil:
+			sp = ch.SpaceID
 		}
 		if sp == uuid.Nil {
 			for _, op := range ops {

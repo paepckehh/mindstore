@@ -75,6 +75,15 @@ func New(cfg *config.Config, st *store.Store, fst *filestore.Store, a *auth.Auth
 		checkin: checkin.New(ocrEngine), logger: logger,
 		started: time.Now(), webFS: sub, index: index, pres: map[string]*rateBucket{}, favFetch: map[string]*rateBucket{},
 	}
+	hubs.SetRootFilter(func(space uuid.UUID, user *realtime.User, root uuid.UUID) bool {
+		actor := ""
+		admin := false
+		if user != nil {
+			actor = user.Email
+			admin = user.Admin
+		}
+		return st.RootPermission(space, root, actor, admin) >= store.PermView
+	})
 	s.mux = http.NewServeMux()
 	s.routes()
 	return s, nil
@@ -97,6 +106,12 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/spaces", s.handleCreateSpace)
 	m.HandleFunc("PATCH /api/v1/spaces/{space}", s.handleRenameSpace)
 
+	m.HandleFunc("GET /api/v1/lists", s.handleListLists)
+	m.HandleFunc("GET /api/v1/lists/{list}", s.handleGetList)
+	m.HandleFunc("POST /api/v1/lists", s.handleCreateList)
+	m.HandleFunc("PATCH /api/v1/lists/{list}", s.handleUpdateList)
+	m.HandleFunc("DELETE /api/v1/lists/{list}", s.handleDeleteList)
+
 	m.HandleFunc("GET /api/v1/s/{space}", s.handleSnapshot)
 	m.HandleFunc("GET /api/v1/s/{space}/events", s.handleEvents)
 	m.HandleFunc("GET /api/v1/s/{space}/search", s.handleSearch)
@@ -110,6 +125,8 @@ func (s *Server) routes() {
 	m.HandleFunc("PUT /api/v1/s/{space}/nodes/{node}/content", s.handlePutContent)
 	m.HandleFunc("POST /api/v1/s/{space}/nodes/{node}/move", s.handleMoveNode)
 	m.HandleFunc("DELETE /api/v1/s/{space}/nodes/{node}", s.handleDeleteNode)
+	m.HandleFunc("GET /api/v1/s/{space}/nodes/{node}/acl", s.handleGetACL)
+	m.HandleFunc("PUT /api/v1/s/{space}/nodes/{node}/acl", s.handlePutACL)
 	m.HandleFunc("POST /api/v1/s/{space}/upload", s.handleUpload)
 	m.HandleFunc("GET /api/v1/s/{space}/trash", s.handleListTrash)
 	m.HandleFunc("DELETE /api/v1/s/{space}/trash", s.handleEmptyTrash)
@@ -198,6 +215,8 @@ func storeErrStatus(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, store.ErrLimit), errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrCycle):
 		return http.StatusConflict
+	case errors.Is(err, store.ErrForbidden):
+		return http.StatusForbidden
 	case errors.Is(err, store.ErrClosed):
 		return http.StatusServiceUnavailable
 	default:

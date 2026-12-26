@@ -36,8 +36,10 @@ type trashNode struct {
 }
 
 type trashPayload struct {
-	RootID uuid.UUID   `json:"root_id"`
-	Nodes  []trashNode `json:"nodes"`
+	RootID        uuid.UUID   `json:"root_id"`
+	RootCreatedBy string      `json:"root_created_by,omitempty"`
+	ACL           []ACLEntry  `json:"acl"`
+	Nodes         []trashNode `json:"nodes"`
 }
 
 func applyOp(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
@@ -64,6 +66,14 @@ func applyOp(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		return nil, opIndexNode(tx, op)
 	case OpDeleteIndex, OpResetIndex:
 		return nil, opDeleteIndex(tx, op)
+	case OpSetACL:
+		return opSetACL(tx, op, now)
+	case OpCreateList:
+		return opCreateList(tx, op, now)
+	case OpUpdateList:
+		return opUpdateList(tx, op, now)
+	case OpDeleteList:
+		return opDeleteList(tx, op, now)
 	default:
 		return nil, fmt.Errorf("%w: unknown op type", ErrValidation)
 	}
@@ -386,6 +396,9 @@ func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		if parent.ChildCount >= MaxChildren {
 			return nil, fmt.Errorf("%w: child limit", ErrLimit)
 		}
+		if _, err := requireNodePermTx(tx, op.Space, op.Parent, op.Actor, op.ActorAdmin, PermModify); err != nil {
+			return nil, err
+		}
 		depth = int(parent.Depth) + 1
 		if depth > MaxDepth {
 			return nil, fmt.Errorf("%w: depth limit", ErrLimit)
@@ -425,6 +438,11 @@ func opCreateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	}
 	if err := insertNodeTx(tx, n); err != nil {
 		return nil, err
+	}
+	if op.Parent == uuid.Nil {
+		if err := insertDefaultACLTx(tx, id, op.Actor, now); err != nil {
+			return nil, err
+		}
 	}
 	if op.Parent != uuid.Nil {
 		if _, err := tx.Exec(`UPDATE nodes SET child_count = child_count + 1 WHERE id = ?`, op.Parent[:]); err != nil {
@@ -475,6 +493,9 @@ func opUpdateNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	}
 	old, err := loadNodeTx(tx, op.Space, op.NodeID)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := requireNodePermTx(tx, op.Space, old.ID, op.Actor, op.ActorAdmin, PermModify); err != nil {
 		return nil, err
 	}
 	title, subtitle := old.Title, old.Subtitle
@@ -611,6 +632,41 @@ func opMoveNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 			}
 		}
 	}
+	oldRoot := node.ID
+	if node.Parent != uuid.Nil {
+		oldRoot, err = rootOfNodeTx(tx, op.Space, node.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var newRoot uuid.UUID
+	if newParent != uuid.Nil {
+		newRoot, err = rootOfNodeTx(tx, op.Space, newParent)
+		if err != nil {
+			return nil, err
+		}
+	}
+	switch {
+	case newParent == uuid.Nil && node.Parent == uuid.Nil:
+		if err := requirePermTx(tx, oldRoot, op.Actor, op.ActorAdmin, PermModify); err != nil {
+			return nil, err
+		}
+	case newParent == uuid.Nil:
+		if err := requirePermTx(tx, oldRoot, op.Actor, op.ActorAdmin, PermAdmin); err != nil {
+			return nil, err
+		}
+	case newRoot == oldRoot:
+		if err := requirePermTx(tx, oldRoot, op.Actor, op.ActorAdmin, PermModify); err != nil {
+			return nil, err
+		}
+	default:
+		if err := requirePermTx(tx, oldRoot, op.Actor, op.ActorAdmin, PermAdmin); err != nil {
+			return nil, err
+		}
+		if err := requirePermTx(tx, newRoot, op.Actor, op.ActorAdmin, PermModify); err != nil {
+			return nil, err
+		}
+	}
 	var maxDepth int
 	err = tx.QueryRow(`WITH RECURSIVE sub(id) AS (
 		SELECT id FROM nodes WHERE id = ?
@@ -717,6 +773,32 @@ func opMoveNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 			return nil, err
 		}
 	}
+	if newParent == uuid.Nil && node.Parent != uuid.Nil {
+		entries, err := loadNodeACLTx(tx, oldRoot)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) == 0 {
+			var creator string
+			if err := tx.QueryRow(`SELECT created_by FROM nodes WHERE id = ?`, oldRoot[:]).Scan(&creator); err != nil {
+				return nil, err
+			}
+			if err := insertDefaultACLTx(tx, node.ID, creator, now); err != nil {
+				return nil, err
+			}
+		} else {
+			for _, e := range entries {
+				if err := insertACLRowTx(tx, node.ID, e.Principal, e.Permission, e.GrantedBy, now); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if newParent != uuid.Nil && node.Parent == uuid.Nil {
+		if _, err := tx.Exec(`DELETE FROM node_acl WHERE node_id = ?`, node.ID[:]); err != nil {
+			return nil, err
+		}
+	}
 	ids, err := subtreeIDsTx(tx, node.ID)
 	if err != nil {
 		return nil, err
@@ -795,6 +877,18 @@ func opDeleteNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
+	governingRoot, err := requireNodePermTx(tx, op.Space, node.ID, op.Actor, op.ActorAdmin, PermAdmin)
+	if err != nil {
+		return nil, err
+	}
+	var governingCreator string
+	if err := tx.QueryRow(`SELECT created_by FROM nodes WHERE id = ?`, governingRoot[:]).Scan(&governingCreator); err != nil {
+		return nil, err
+	}
+	governingACL, err := loadNodeACLTx(tx, governingRoot)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := tx.Query(`WITH RECURSIVE sub(id) AS (
 		SELECT id FROM nodes WHERE id = ?
 		UNION ALL
@@ -848,7 +942,7 @@ func opDeleteNode(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	if len(nodes) == 0 {
 		return nil, ErrNotFound
 	}
-	payload, err := encodeTrashPayload(trashPayload{RootID: node.ID, Nodes: nodes})
+	payload, err := encodeTrashPayload(trashPayload{RootID: node.ID, RootCreatedBy: governingCreator, ACL: governingACL, Nodes: nodes})
 	if err != nil {
 		return nil, err
 	}
@@ -933,6 +1027,19 @@ func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	if root == nil {
 		root = &p.Nodes[0]
 	}
+	aclCreator := p.RootCreatedBy
+	if aclCreator == "" {
+		aclCreator = root.CreatedBy
+	}
+	if op.Actor != "system" && !op.ActorAdmin {
+		perm, err := evalEntriesTx(tx, p.ACL, aclCreator, op.Actor, false)
+		if err != nil {
+			return nil, err
+		}
+		if perm < PermAdmin {
+			return nil, fmt.Errorf("%w: admin required", ErrForbidden)
+		}
+	}
 	targetParent := root.Parent
 	if op.UseTargetParent {
 		targetParent = op.TargetParent
@@ -957,6 +1064,13 @@ func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	} else {
 		targetNode, err = loadNodeTx(tx, op.Space, targetParent)
 		if err != nil {
+			return nil, err
+		}
+		targetRoot, err := rootOfNodeTx(tx, op.Space, targetParent)
+		if err != nil {
+			return nil, err
+		}
+		if err := requirePermTx(tx, targetRoot, op.Actor, op.ActorAdmin, PermAdmin); err != nil {
 			return nil, err
 		}
 		if targetNode.ChildCount >= MaxChildren {
@@ -1032,6 +1146,20 @@ func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 		if _, err := tx.Exec(`UPDATE nodes SET child_count = child_count + 1 WHERE id = ?`, targetParent[:]); err != nil {
 			return nil, err
 		}
+	} else if p.ACL == nil {
+		if err := insertDefaultACLTx(tx, root.ID, aclCreator, now); err != nil {
+			return nil, err
+		}
+	} else {
+		entries, nerr := NormalizeACL(p.ACL)
+		if nerr != nil {
+			return nil, nerr
+		}
+		for _, e := range entries {
+			if err := insertACLRowTx(tx, root.ID, e.Principal, e.Permission, op.Actor, now); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM trash WHERE id = ?`, op.TrashID[:]); err != nil {
 		return nil, err
@@ -1067,6 +1195,22 @@ func opRestoreTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 	op.ResultNode = rootNode
 	out = append(out, Change{Type: "trash.restore", Node: rootNode, TrashID: op.TrashID, SubtreeCount: len(restored)})
 	return out, nil
+}
+
+func trashPayloadByIDTx(tx *sql.Tx, id uuid.UUID) (trashPayload, error) {
+	var payload []byte
+	err := tx.QueryRow(`SELECT payload FROM trash WHERE id = ?`, id[:]).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return trashPayload{}, nil
+	}
+	if err != nil {
+		return trashPayload{}, err
+	}
+	p, err := decodeTrashPayload(payload)
+	if err != nil {
+		return trashPayload{}, err
+	}
+	return p, nil
 }
 
 func purgeTrashRowTx(tx *sql.Tx, id uuid.UUID) (int, error) {
@@ -1133,6 +1277,33 @@ func opPurgeTrash(tx *sql.Tx, op *Op, now time.Time) ([]Change, error) {
 			return nil, err
 		}
 		rows.Close()
+	}
+	if op.Actor != "system" && !op.ActorAdmin {
+		for _, id := range ids {
+			payload, err := trashPayloadByIDTx(tx, id)
+			if err != nil {
+				return nil, err
+			}
+			creator := payload.RootCreatedBy
+			if creator == "" {
+				for i := range payload.Nodes {
+					if payload.Nodes[i].ID == payload.RootID {
+						creator = payload.Nodes[i].CreatedBy
+						break
+					}
+				}
+			}
+			if creator == "" && len(payload.Nodes) > 0 {
+				creator = payload.Nodes[0].CreatedBy
+			}
+			perm, err := evalEntriesTx(tx, payload.ACL, creator, op.Actor, false)
+			if err != nil {
+				return nil, err
+			}
+			if perm < PermAdmin {
+				return nil, fmt.Errorf("%w: admin required", ErrForbidden)
+			}
+		}
 	}
 	total := 0
 	for _, id := range ids {
@@ -1229,16 +1400,24 @@ func (s *Store) ListTrash(ctx context.Context, space uuid.UUID) ([]*TrashItem, e
 		item := &TrashItem{ID: id, Space: space, Parent: parent, Pos: uint16(pos), DeletedAt: time.Unix(0, deletedAt).UTC(), DeletedBy: deletedBy}
 		if p, err := decodeTrashPayload(payload); err == nil && len(p.Nodes) > 0 {
 			item.SubtreeCount = len(p.Nodes)
+			item.ACL = p.ACL
+			item.RootCreatedBy = p.RootCreatedBy
 			for _, n := range p.Nodes {
 				if n.ID == p.RootID {
 					item.RootTitle = n.Title
 					item.RootKind = n.Kind
+					if item.RootCreatedBy == "" {
+						item.RootCreatedBy = n.CreatedBy
+					}
 					break
 				}
 			}
 			if item.RootTitle == "" {
 				item.RootTitle = p.Nodes[0].Title
 				item.RootKind = p.Nodes[0].Kind
+				if item.RootCreatedBy == "" {
+					item.RootCreatedBy = p.Nodes[0].CreatedBy
+				}
 			}
 		}
 		out = append(out, item)

@@ -429,3 +429,19 @@ a{color:var(--cyan)}
 .checkin-step .st-label{font-weight:600;color:var(--ink)}
 .checkin-step .st-detail{color:var(--ink-dim);font-size:11px;word-break:break-word}
 .checkin-step .st-why{color:var(--ink-faint);font-size:10px}
+
+/* Rights and public lists */
+.acl-rows{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.acl-row{display:grid;grid-template-columns:minmax(120px,1fr) minmax(140px,1.4fr) minmax(120px,1fr) 44px;gap:8px;align-items:center}
+.acl-row .input,.list-editor .input{margin:0;min-width:0}
+.acl-value{min-width:0;display:flex;align-items:center}
+.acl-value .input{width:100%}
+.list-item{display:flex;align-items:center;gap:10px;padding:10px;border:1px solid rgba(196,181,253,.12);border-radius:11px;margin-bottom:8px}
+.list-item .item-main{flex:1;min-width:0}
+.list-item .item-title{font-size:13px;font-weight:600}
+.list-item .item-sub{font-size:11px;color:var(--ink-dim)}
+.list-members{font-size:11px;color:var(--ink-faint);margin-top:3px;word-break:break-word}
+.list-editor{display:flex;flex-direction:column;gap:10px}
+.list-editor .md-tools{margin-top:0}
+.stage-error{font-size:12px;color:var(--danger);margin-top:10px}
+@media (max-width:560px){.acl-row{grid-template-columns:1fr 1fr;}.acl-row .icon-btn{justify-self:end}}

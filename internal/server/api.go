@@ -37,6 +37,7 @@ func (s *Server) handleListSpaces(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	sess := s.session(r)
 	type outSpace struct {
 		*store.Space
 		NodeCount  int `json:"node_count"`
@@ -47,11 +48,14 @@ func (s *Server) handleListSpaces(w http.ResponseWriter, r *http.Request) {
 	for _, sp := range spaces {
 		o := outSpace{Space: sp}
 		if img := s.st.Image(sp.ID); img != nil {
-			o.NodeCount = len(img.Nodes)
-			o.RootCount = len(img.Roots)
+			o.NodeCount, o.RootCount = s.visibleCounts(sp.ID, img, sess)
 		}
 		if items, err := s.st.ListTrash(r.Context(), sp.ID); err == nil {
-			o.TrashCount = len(items)
+			for _, it := range items {
+				if s.trashItemPerm(it, sess) >= store.PermView {
+					o.TrashCount++
+				}
+			}
 		}
 		out = append(out, o)
 	}
@@ -107,30 +111,30 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid space id")
 		return
 	}
-	if s.st.Image(space) == nil {
-		writeErr(w, http.StatusNotFound, "space not found")
-		return
-	}
-	hub := s.hubs.Hub(space)
-	seq := hub.Seq()
 	img := s.st.Image(space)
 	if img == nil {
 		writeErr(w, http.StatusNotFound, "space not found")
 		return
 	}
+	hub := s.hubs.Hub(space)
+	seq := hub.Seq()
 	sp, err := s.st.GetSpace(r.Context(), space)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
 	sess := s.session(r)
+	perms := s.rootPerms(space, img, sess)
+	permsJSON := s.permsJSON(perms)
+	visible := s.visibleNodes(img, perms)
 	authInfo := s.auth.Me(sess)
 	meta := map[string]any{
 		"type":         "meta",
 		"space":        sp,
 		"seq":          seq,
-		"nodes_count":  len(img.Nodes),
+		"nodes_count":  len(visible),
 		"auth":         authInfo,
+		"permissions":  permsJSON,
 		"generated_at": time.Now().UTC(),
 	}
 	if strings.Contains(r.Header.Get("Accept"), "application/json") {
@@ -138,7 +142,8 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 			"space":        sp,
 			"seq":          seq,
 			"auth":         authInfo,
-			"nodes":        img.Ordered(),
+			"permissions":  permsJSON,
+			"nodes":        visible,
 			"generated_at": time.Now().UTC(),
 		})
 		return
@@ -151,7 +156,7 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	defer gz.Close()
 	enc := json.NewEncoder(gz)
 	_ = enc.Encode(meta)
-	for _, n := range img.Ordered() {
+	for _, n := range visible {
 		_ = enc.Encode(map[string]any{"type": "node", "node": n})
 	}
 	_ = enc.Encode(map[string]any{"type": "done", "seq": seq})
@@ -168,11 +173,10 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, ok := img.Nodes[id]
-	if !ok {
+	if !ok || !s.canViewNode(space, img, id, s.session(r)) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
-	_ = space
 	writeJSON(w, http.StatusOK, map[string]any{"node": n, "ancestors": img.Ancestors(id)})
 }
 
@@ -182,6 +186,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	started := time.Now()
+	allowed := s.rootPerms(space, img, s.session(r))
 	qRaw := strings.TrimSpace(r.URL.Query().Get("q"))
 	q := strings.ToLower(qRaw)
 	kindFilter := r.URL.Query().Get("kind")
@@ -213,7 +218,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				for _, h := range hits {
 					n, ok := img.Nodes[h.NodeID]
-					if !ok {
+					if !ok || allowed[img.RootOf(h.NodeID)] < store.PermView {
 						continue
 					}
 					matchField, excerpt := "", ""
@@ -251,6 +256,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, n := range img.Ordered() {
+		if allowed[img.RootOf(n.ID)] < store.PermView {
+			continue
+		}
 		if kinds != nil && !kinds[int(n.Kind)] {
 			continue
 		}
@@ -429,10 +437,14 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid parent id")
 		return
 	}
+	if !s.requireParentModify(w, space, img, parent, sess) {
+		return
+	}
 	op := &store.Op{
 		Type: store.OpCreateNode, Space: space, Parent: parent, Pos: req.Pos,
 		Title: req.Title, Subtitle: req.Subtitle, Actor: sess.Email,
-		IndexText: req.IndexText,
+		ActorAdmin: sess.Admin(s.cfg.OIDCAdminGroup),
+		IndexText:  req.IndexText,
 	}
 	kind := store.KindPlain
 	if req.Kind != nil {
@@ -547,8 +559,11 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	existing, ok := img.Nodes[id]
-	if !ok {
+	if !ok || !s.canViewNode(space, img, id, sess) {
 		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if _, _, ok := s.requireNodeLevel(w, space, img, id, sess, store.PermModify); !ok {
 		return
 	}
 	var req struct {
@@ -562,7 +577,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	op := &store.Op{Type: store.OpUpdateNode, Space: space, NodeID: id, Actor: sess.Email}
+	op := &store.Op{Type: store.OpUpdateNode, Space: space, NodeID: id, Actor: sess.Email, ActorAdmin: sess.Admin(s.cfg.OIDCAdminGroup)}
 	if req.Title != nil {
 		op.SetTitle = true
 		op.Title = *req.Title
@@ -625,11 +640,14 @@ func (s *Server) handlePutContent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid node id")
 		return
 	}
-	if _, ok := img.Nodes[id]; !ok {
+	if _, ok := img.Nodes[id]; !ok || !s.canViewNode(space, img, id, sess) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
-	op := &store.Op{Type: store.OpUpdateNode, Space: space, NodeID: id, Actor: sess.Email, SetContent: true}
+	if _, _, ok := s.requireNodeLevel(w, space, img, id, sess, store.PermModify); !ok {
+		return
+	}
+	op := &store.Op{Type: store.OpUpdateNode, Space: space, NodeID: id, Actor: sess.Email, ActorAdmin: sess.Admin(s.cfg.OIDCAdminGroup), SetContent: true}
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	switch {
 	case strings.HasPrefix(ct, "multipart/form-data"):
@@ -726,13 +744,16 @@ func (s *Server) handleMoveNode(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	space, _, ok := s.spaceImage(w, r)
+	space, img, ok := s.spaceImage(w, r)
 	if !ok {
 		return
 	}
 	id, err := uuid.Parse(r.PathValue("node"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	if _, _, ok := s.requireNodeLevel(w, space, img, id, sess, store.PermView); !ok {
 		return
 	}
 	var req struct {
@@ -747,7 +768,17 @@ func (s *Server) handleMoveNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid parent id")
 		return
 	}
-	op := &store.Op{Type: store.OpMoveNode, Space: space, NodeID: id, Parent: parent, Pos: req.Pos, Actor: sess.Email}
+	if parent != uuid.Nil {
+		if _, ok := img.Nodes[parent]; !ok {
+			writeErr(w, http.StatusNotFound, "parent not found")
+			return
+		}
+		if _, perm := s.nodeLevel(space, img, parent, sess); perm < store.PermView {
+			writeErr(w, http.StatusNotFound, "parent not found")
+			return
+		}
+	}
+	op := &store.Op{Type: store.OpMoveNode, Space: space, NodeID: id, Parent: parent, Pos: req.Pos, Actor: sess.Email, ActorAdmin: sess.Admin(s.cfg.OIDCAdminGroup)}
 	if err := s.st.Do(r.Context(), op); err != nil {
 		writeStoreErr(w, err)
 		return
@@ -760,7 +791,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	space, _, ok := s.spaceImage(w, r)
+	space, img, ok := s.spaceImage(w, r)
 	if !ok {
 		return
 	}
@@ -769,7 +800,10 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid node id")
 		return
 	}
-	op := &store.Op{Type: store.OpDeleteNode, Space: space, NodeID: id, Actor: sess.Email}
+	if _, _, ok := s.requireNodeLevel(w, space, img, id, sess, store.PermAdmin); !ok {
+		return
+	}
+	op := &store.Op{Type: store.OpDeleteNode, Space: space, NodeID: id, Actor: sess.Email, ActorAdmin: sess.Admin(s.cfg.OIDCAdminGroup)}
 	if err := s.st.Do(r.Context(), op); err != nil {
 		writeStoreErr(w, err)
 		return
@@ -791,10 +825,14 @@ func (s *Server) handleListTrash(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	if items == nil {
-		items = []*store.TrashItem{}
+	sess := s.session(r)
+	out := make([]*store.TrashItem, 0, len(items))
+	for _, it := range items {
+		if s.trashItemPerm(it, sess) >= store.PermView {
+			out = append(out, it)
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
 
 func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
@@ -818,13 +856,38 @@ func (s *Server) handleRestoreTrash(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	space, _, ok := s.spaceImage(w, r)
+	space, img, ok := s.spaceImage(w, r)
 	if !ok {
 		return
 	}
 	trashID, err := uuid.Parse(r.PathValue("trash"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid trash id")
+		return
+	}
+	items, err := s.st.ListTrash(r.Context(), space)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	var item *store.TrashItem
+	for _, it := range items {
+		if it.ID == trashID {
+			item = it
+			break
+		}
+	}
+	if item == nil {
+		writeErr(w, http.StatusNotFound, "trash item not found")
+		return
+	}
+	perm := s.trashItemPerm(item, sess)
+	if perm < store.PermView {
+		writeErr(w, http.StatusNotFound, "trash item not found")
+		return
+	}
+	if perm < store.PermAdmin {
+		writeErr(w, http.StatusForbidden, "forbidden")
 		return
 	}
 	var req struct {
@@ -834,7 +897,7 @@ func (s *Server) handleRestoreTrash(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(w, r, &req) {
 		return
 	}
-	op := &store.Op{Type: store.OpRestoreTrash, Space: space, TrashID: trashID, TargetPos: req.Pos, Actor: sess.Email}
+	op := &store.Op{Type: store.OpRestoreTrash, Space: space, TrashID: trashID, TargetPos: req.Pos, Actor: sess.Email, ActorAdmin: sess.Admin(s.cfg.OIDCAdminGroup)}
 	if req.ParentID != nil {
 		parent, err := parseUUID(*req.ParentID)
 		if err != nil {
@@ -843,6 +906,11 @@ func (s *Server) handleRestoreTrash(w http.ResponseWriter, r *http.Request) {
 		}
 		op.UseTargetParent = true
 		op.TargetParent = parent
+		if parent != uuid.Nil {
+			if _, _, ok := s.requireNodeLevel(w, space, img, parent, sess, store.PermAdmin); !ok {
+				return
+			}
+		}
 	}
 	if err := s.st.Do(r.Context(), op); err != nil {
 		writeStoreErr(w, err)
@@ -865,7 +933,32 @@ func (s *Server) handlePurgeTrash(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid trash id")
 		return
 	}
-	op := &store.Op{Type: store.OpPurgeTrash, Space: space, TrashID: trashID, Actor: sess.Email}
+	items, err := s.st.ListTrash(r.Context(), space)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	var item *store.TrashItem
+	for _, it := range items {
+		if it.ID == trashID {
+			item = it
+			break
+		}
+	}
+	if item == nil {
+		writeErr(w, http.StatusNotFound, "trash item not found")
+		return
+	}
+	perm := s.trashItemPerm(item, sess)
+	if perm < store.PermView {
+		writeErr(w, http.StatusNotFound, "trash item not found")
+		return
+	}
+	if perm < store.PermAdmin {
+		writeErr(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	op := &store.Op{Type: store.OpPurgeTrash, Space: space, TrashID: trashID, Actor: sess.Email, ActorAdmin: sess.Admin(s.cfg.OIDCAdminGroup)}
 	if err := s.st.Do(r.Context(), op); err != nil {
 		writeStoreErr(w, err)
 		return
@@ -882,7 +975,22 @@ func (s *Server) handleEmptyTrash(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	op := &store.Op{Type: store.OpPurgeTrash, Space: space, Actor: sess.Email}
+	items, err := s.st.ListTrash(r.Context(), space)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	for _, it := range items {
+		perm := s.trashItemPerm(it, sess)
+		if perm < store.PermView {
+			continue
+		}
+		if perm < store.PermAdmin {
+			writeErr(w, http.StatusForbidden, "forbidden")
+			return
+		}
+	}
+	op := &store.Op{Type: store.OpPurgeTrash, Space: space, Actor: sess.Email, ActorAdmin: sess.Admin(s.cfg.OIDCAdminGroup)}
 	if err := s.st.Do(r.Context(), op); err != nil {
 		writeStoreErr(w, err)
 		return
@@ -899,7 +1007,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	space, _, ok := s.spaceImage(w, r)
+	space, img, ok := s.spaceImage(w, r)
 	if !ok {
 		return
 	}
@@ -949,10 +1057,25 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, "invalid parent id")
 		return
 	}
+	if parent != uuid.Nil {
+		if _, ok := img.Nodes[parent]; !ok {
+			fail(http.StatusNotFound, "parent not found")
+			return
+		}
+		if _, perm := s.nodeLevel(space, img, parent, sess); perm < store.PermModify {
+			if perm < store.PermView {
+				fail(http.StatusNotFound, "parent not found")
+			} else {
+				fail(http.StatusForbidden, "forbidden")
+			}
+			return
+		}
+	}
 	pos64, _ := strconv.ParseUint(r.FormValue("pos"), 10, 16)
 	op := &store.Op{
 		Type: store.OpCreateNode, Space: space, Parent: parent, Pos: uint16(pos64),
 		Title: strings.TrimSpace(r.FormValue("title")), Subtitle: r.FormValue("subtitle"), Actor: sess.Email,
+		ActorAdmin: sess.Admin(s.cfg.OIDCAdminGroup),
 	}
 	file, hdr, fileErr := r.FormFile("file")
 	if fileErr == nil {
@@ -1061,7 +1184,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
-	_, img, ok := s.spaceImage(w, r)
+	space, img, ok := s.spaceImage(w, r)
 	if !ok {
 		return
 	}
@@ -1071,7 +1194,7 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, ok := img.Nodes[id]
-	if !ok {
+	if !ok || !s.canViewNode(space, img, id, s.session(r)) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
@@ -1191,7 +1314,7 @@ func extensionForMedia(media string) string {
 }
 
 func (s *Server) handleNodeFaviconGet(w http.ResponseWriter, r *http.Request) {
-	_, img, ok := s.spaceImage(w, r)
+	space, img, ok := s.spaceImage(w, r)
 	if !ok {
 		return
 	}
@@ -1201,7 +1324,7 @@ func (s *Server) handleNodeFaviconGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, ok := img.Nodes[id]
-	if !ok {
+	if !ok || !s.canViewNode(space, img, id, s.session(r)) {
 		writeErr(w, http.StatusNotFound, "node not found")
 		return
 	}
@@ -1246,8 +1369,11 @@ func (s *Server) handleNodeFaviconUpload(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	existing, ok := img.Nodes[id]
-	if !ok {
+	if !ok || !s.canViewNode(space, img, id, sess) {
 		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if _, _, ok := s.requireNodeLevel(w, space, img, id, sess, store.PermModify); !ok {
 		return
 	}
 	if existing.Bookmark == nil || existing.Bookmark.URL == "" {
@@ -1306,6 +1432,7 @@ func (s *Server) handleNodeFaviconUpload(w http.ResponseWriter, r *http.Request)
 	bm.CheckedAt = time.Now().UTC()
 	op := &store.Op{
 		Type: store.OpUpdateNode, Space: space, NodeID: id, Actor: sess.Email,
+		ActorAdmin:  sess.Admin(s.cfg.OIDCAdminGroup),
 		SetBookmark: true, Bookmark: &bm, FaviconMedia: media,
 	}
 	if err := s.st.Do(r.Context(), op); err != nil {
@@ -1330,8 +1457,11 @@ func (s *Server) handleNodeFaviconFetch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	n, ok := img.Nodes[id]
-	if !ok {
+	if !ok || !s.canViewNode(space, img, id, sess) {
 		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if _, _, ok := s.requireNodeLevel(w, space, img, id, sess, store.PermModify); !ok {
 		return
 	}
 	if n.Bookmark == nil || n.Bookmark.URL == "" {
@@ -1451,10 +1581,14 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 	if sp, err := s.st.GetSpace(r.Context(), space); err == nil {
 		spaceName = sp.Name
 	}
+	allowed := s.rootPerms(space, img, s.session(r))
 	nodes := make([]agent.ContextNode, 0, len(img.Nodes))
 	for _, n := range img.Ordered() {
 		if len(nodes) >= 250 {
 			break
+		}
+		if allowed[img.RootOf(n.ID)] < store.PermView {
+			continue
 		}
 		cn := agent.ContextNode{ID: n.ID.String(), Title: n.Title, Subtitle: n.Subtitle, Kind: int(n.Kind)}
 		if n.Bookmark != nil {

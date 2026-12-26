@@ -56,3 +56,40 @@ CREATE TABLE IF NOT EXISTS trash (
   payload    BLOB NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS trash_space ON trash(space_id, deleted_at);
+
+CREATE TABLE IF NOT EXISTS user_lists (
+  id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+  name       TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 128),
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS user_lists_name ON user_lists(name COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS user_list_members (
+  list_id BLOB NOT NULL REFERENCES user_lists(id) ON DELETE CASCADE,
+  email   TEXT NOT NULL CHECK (length(email) BETWEEN 3 AND 320),
+  PRIMARY KEY (list_id, email)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS node_acl (
+  node_id    BLOB NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  principal  TEXT NOT NULL,
+  permission INTEGER NOT NULL CHECK (permission BETWEEN 1 AND 3),
+  granted_by TEXT NOT NULL,
+  granted_at INTEGER NOT NULL,
+  PRIMARY KEY (node_id, principal)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS node_acl_root_only_insert
+BEFORE INSERT ON node_acl
+WHEN NOT EXISTS (SELECT 1 FROM nodes WHERE id = NEW.node_id AND parent_id IS NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'node_acl only on root nodes');
+END;
+CREATE TRIGGER IF NOT EXISTS node_acl_root_only_update
+BEFORE UPDATE OF node_id ON node_acl
+WHEN NOT EXISTS (SELECT 1 FROM nodes WHERE id = NEW.node_id AND parent_id IS NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'node_acl only on root nodes');
+END;

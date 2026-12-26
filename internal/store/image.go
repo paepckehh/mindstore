@@ -15,6 +15,7 @@ type Image struct {
 	Children  map[uuid.UUID][]*Node
 	Roots     []*Node
 	Bookmarks map[uuid.UUID]*Bookmark
+	ACL       map[uuid.UUID][]ACLEntry
 }
 
 func loadImage(ctx context.Context, db *sql.DB, space uuid.UUID) (*Image, error) {
@@ -50,7 +51,38 @@ func loadImage(ctx context.Context, db *sql.DB, space uuid.UUID) (*Image, error)
 		Nodes:     map[uuid.UUID]*Node{},
 		Children:  map[uuid.UUID][]*Node{},
 		Bookmarks: bookmarks,
+		ACL:       map[uuid.UUID][]ACLEntry{},
 	}
+	aclRows, err := db.QueryContext(ctx, `SELECT a.node_id, a.principal, a.permission, a.granted_by, a.granted_at
+		FROM node_acl a JOIN nodes n ON n.id = a.node_id WHERE n.space_id = ? AND n.parent_id IS NULL
+		ORDER BY a.node_id, a.principal`, space[:])
+	if err != nil {
+		return nil, err
+	}
+	for aclRows.Next() {
+		var idB []byte
+		var principal, grantedBy string
+		var perm int
+		var grantedAt int64
+		if err := aclRows.Scan(&idB, &principal, &perm, &grantedBy, &grantedAt); err != nil {
+			aclRows.Close()
+			return nil, err
+		}
+		id, err := uuid.FromBytes(idB)
+		if err != nil {
+			aclRows.Close()
+			return nil, err
+		}
+		img.ACL[id] = append(img.ACL[id], ACLEntry{
+			NodeID: id, Principal: principal, Permission: Permission(perm),
+			GrantedBy: grantedBy, GrantedAt: time.Unix(0, grantedAt).UTC(),
+		})
+	}
+	if err := aclRows.Err(); err != nil {
+		aclRows.Close()
+		return nil, err
+	}
+	aclRows.Close()
 	rows, err := db.QueryContext(ctx, `SELECT id, space_id, parent_id, pos, depth, child_count, kind, title, subtitle,
 		content_hash, has_index_text, created_at, created_by, updated_at, updated_by FROM nodes WHERE space_id = ? ORDER BY depth ASC, pos ASC`, space[:])
 	if err != nil {
@@ -119,6 +151,28 @@ func (im *Image) Node(id uuid.UUID) (*Node, bool) {
 	}
 	n, ok := im.Nodes[id]
 	return n, ok
+}
+
+// RootOf returns the root ancestor of id, or uuid.Nil when id is unknown.
+func (im *Image) RootOf(id uuid.UUID) uuid.UUID {
+	if im == nil {
+		return uuid.Nil
+	}
+	n, ok := im.Nodes[id]
+	if !ok {
+		return uuid.Nil
+	}
+	for i := 0; i < MaxDepth && n != nil; i++ {
+		if n.Parent == uuid.Nil {
+			return n.ID
+		}
+		parent, ok := im.Nodes[n.Parent]
+		if !ok {
+			return uuid.Nil
+		}
+		n = parent
+	}
+	return uuid.Nil
 }
 
 func (im *Image) Kids(parent uuid.UUID) []*Node {

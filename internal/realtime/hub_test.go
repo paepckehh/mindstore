@@ -167,3 +167,59 @@ func TestPresenceEphemeralAuthOnly(t *testing.T) {
 		t.Fatalf("expected leave frame: %q", f)
 	}
 }
+
+func TestRootFilteredBroadcastAndReplay(t *testing.T) {
+	t.Parallel()
+	m := NewManager()
+	defer m.Close()
+	space := uuid.New()
+	hidden, public := uuid.New(), uuid.New()
+	m.SetRootFilter(func(sp uuid.UUID, u *User, root uuid.UUID) bool {
+		if root == uuid.Nil {
+			return true
+		}
+		if root == hidden {
+			return u != nil && u.Email == "bob@example.com"
+		}
+		return true
+	})
+	h := m.Hub(space)
+	anon := h.Subscribe(0, nil)
+	defer anon.Close()
+	bob := h.Subscribe(0, &User{Email: "bob@example.com"})
+	defer bob.Close()
+	_ = waitFrame(t, bob) // own presence join frame
+	h.PublishRoot(hidden, "node.upsert", map[string]string{"id": "hidden"})
+	h.PublishRoot(public, "node.upsert", map[string]string{"id": "public"})
+
+	anonFrame := waitFrame(t, anon)
+	if !contains(string(anonFrame), `"id":"public"`) || contains(string(anonFrame), `"id":"hidden"`) {
+		t.Fatalf("anon live frame = %q", anonFrame)
+	}
+	bobFirst := waitFrame(t, bob)
+	bobSecond := waitFrame(t, bob)
+	if !contains(string(bobFirst), `"id":"hidden"`) || !contains(string(bobSecond), `"id":"public"`) {
+		t.Fatalf("bob frames = %q / %q", bobFirst, bobSecond)
+	}
+
+	replayAnon := h.Subscribe(0, nil)
+	defer replayAnon.Close()
+	joined := string(replayAnon.Initial[0])
+	_ = joined
+	var replayText string
+	for _, f := range replayAnon.Initial[1:] {
+		replayText += string(f)
+	}
+	if !contains(replayText, `"id":"public"`) || contains(replayText, `"id":"hidden"`) {
+		t.Fatalf("anon replay leaked hidden: %q", replayText)
+	}
+	replayBob := h.Subscribe(0, &User{Email: "bob@example.com"})
+	defer replayBob.Close()
+	var bobReplay string
+	for _, f := range replayBob.Initial[1:] {
+		bobReplay += string(f)
+	}
+	if !contains(bobReplay, `"id":"hidden"`) || !contains(bobReplay, `"id":"public"`) {
+		t.Fatalf("bob replay = %q", bobReplay)
+	}
+}

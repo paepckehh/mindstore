@@ -55,6 +55,98 @@ var migrations = []migration{
 		_, err := tx.Exec(`ALTER TABLE nodes ADD COLUMN has_index_text INTEGER NOT NULL DEFAULT 0 CHECK (has_index_text IN (0, 1))`)
 		return err
 	}},
+	{version: 5, apply: func(tx *sql.Tx) error {
+		now := time.Now().UTC().UnixNano()
+		rows, err := tx.Query(`SELECT id, created_by FROM nodes WHERE parent_id IS NULL`)
+		if err != nil {
+			return err
+		}
+		type rootRow struct {
+			id      []byte
+			creator string
+		}
+		var roots []rootRow
+		for rows.Next() {
+			var r rootRow
+			if err := rows.Scan(&r.id, &r.creator); err != nil {
+				rows.Close()
+				return err
+			}
+			roots = append(roots, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, r := range roots {
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO node_acl(node_id, principal, permission, granted_by, granted_at) VALUES(?,?,?,?,?)`,
+				r.id, PrincipalPublic, PermView, "system", now); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO node_acl(node_id, principal, permission, granted_by, granted_at) VALUES(?,?,?,?,?)`,
+				r.id, PrincipalAuthenticated, PermModify, "system", now); err != nil {
+				return err
+			}
+			if email, err := NormalizeEmail(r.creator); err == nil {
+				if _, err := tx.Exec(`INSERT OR IGNORE INTO node_acl(node_id, principal, permission, granted_by, granted_at) VALUES(?,?,?,?,?)`,
+					r.id, principalUserPrefix+email, PermAdmin, "system", now); err != nil {
+					return err
+				}
+			}
+		}
+		trows, err := tx.Query(`SELECT id, payload FROM trash`)
+		if err != nil {
+			return err
+		}
+		type trashRow struct {
+			id      []byte
+			payload []byte
+		}
+		var trs []trashRow
+		for trows.Next() {
+			var r trashRow
+			if err := trows.Scan(&r.id, &r.payload); err != nil {
+				trows.Close()
+				return err
+			}
+			trs = append(trs, r)
+		}
+		if err := trows.Err(); err != nil {
+			trows.Close()
+			return err
+		}
+		trows.Close()
+		for _, r := range trs {
+			p, err := decodeTrashPayload(r.payload)
+			if err != nil || p.ACL != nil {
+				continue
+			}
+			creator := ""
+			for i := range p.Nodes {
+				if p.Nodes[i].ID == p.RootID {
+					creator = p.Nodes[i].CreatedBy
+					break
+				}
+			}
+			if creator == "" && len(p.Nodes) > 0 {
+				creator = p.Nodes[0].CreatedBy
+			}
+			p.RootCreatedBy = creator
+			p.ACL = []ACLEntry{{Principal: PrincipalPublic, Permission: PermView}, {Principal: PrincipalAuthenticated, Permission: PermModify}}
+			if email, err := NormalizeEmail(creator); err == nil {
+				p.ACL = append(p.ACL, ACLEntry{Principal: principalUserPrefix + email, Permission: PermAdmin})
+			}
+			raw, err := encodeTrashPayload(p)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE trash SET payload = ? WHERE id = ?`, raw, r.id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}},
 }
 
 type spaceSlot struct {
@@ -75,6 +167,8 @@ type Store struct {
 	pubMu     sync.RWMutex
 	publisher func(space uuid.UUID, changes []Change)
 	listeners []func(space uuid.UUID, changes []Change)
+
+	lists atomic.Pointer[listSnapshot]
 
 	maint maintState
 }
@@ -130,6 +224,11 @@ func Open(path string, idxRoot ...string) (*Store, error) {
 		return nil, err
 	}
 	if err := st.seed(); err != nil {
+		_ = writerDB.Close()
+		_ = readerDB.Close()
+		return nil, err
+	}
+	if err := st.reloadLists(); err != nil {
 		_ = writerDB.Close()
 		_ = readerDB.Close()
 		return nil, err
@@ -458,4 +557,126 @@ func (s *Store) BlobMeta(ctx context.Context, hash Sum) (int64, string, error) {
 		return 0, "", err
 	}
 	return info.Size, info.MediaType, nil
+}
+
+func (s *Store) loadLists() (*listSnapshot, error) {
+	rows, err := s.readerDB.Query(`SELECT id, name, created_at, created_by, updated_at, updated_by FROM user_lists ORDER BY lower(name) ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	snap := &listSnapshot{ByID: map[uuid.UUID]*UserList{}}
+	for rows.Next() {
+		var idB []byte
+		var name, createdBy, updatedBy string
+		var createdAt, updatedAt int64
+		if err := rows.Scan(&idB, &name, &createdAt, &createdBy, &updatedAt, &updatedBy); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		id, err := uuid.FromBytes(idB)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		u := &UserList{
+			ID: id, Name: name, CreatedAt: time.Unix(0, createdAt).UTC(), CreatedBy: createdBy,
+			UpdatedAt: time.Unix(0, updatedAt).UTC(), UpdatedBy: updatedBy, Members: []string{},
+		}
+		snap.ByID[id] = u
+		snap.Ordered = append(snap.Ordered, u)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	mrows, err := s.readerDB.Query(`SELECT list_id, email FROM user_list_members ORDER BY list_id, email`)
+	if err != nil {
+		return nil, err
+	}
+	for mrows.Next() {
+		var idB []byte
+		var email string
+		if err := mrows.Scan(&idB, &email); err != nil {
+			mrows.Close()
+			return nil, err
+		}
+		id, err := uuid.FromBytes(idB)
+		if err != nil {
+			mrows.Close()
+			return nil, err
+		}
+		if u := snap.ByID[id]; u != nil {
+			u.Members = append(u.Members, email)
+		}
+	}
+	if err := mrows.Err(); err != nil {
+		mrows.Close()
+		return nil, err
+	}
+	mrows.Close()
+	return snap, nil
+}
+
+func (s *Store) reloadLists() error {
+	snap, err := s.loadLists()
+	if err != nil {
+		return err
+	}
+	s.lists.Store(snap)
+	return nil
+}
+
+func (s *Store) ListUserLists(ctx context.Context) ([]*UserList, error) {
+	snap := s.lists.Load()
+	if snap == nil {
+		return []*UserList{}, nil
+	}
+	out := make([]*UserList, len(snap.Ordered))
+	copy(out, snap.Ordered)
+	return out, nil
+}
+
+func (s *Store) GetUserList(ctx context.Context, id uuid.UUID) (*UserList, error) {
+	snap := s.lists.Load()
+	if snap == nil {
+		return nil, ErrNotFound
+	}
+	l := snap.ByID[id]
+	if l == nil {
+		return nil, ErrNotFound
+	}
+	return l, nil
+}
+
+func (s *Store) ACLPermission(entries []ACLEntry, rootCreator, actor string, admin bool) Permission {
+	return EvalACL(entries, rootCreator, actor, admin, s.lists.Load())
+}
+
+func (s *Store) RootPermission(space, root uuid.UUID, actor string, admin bool) Permission {
+	img := s.Image(space)
+	if img == nil {
+		return PermNone
+	}
+	rootNode, ok := img.Nodes[root]
+	if !ok || rootNode.Parent != uuid.Nil {
+		return PermNone
+	}
+	return EvalACL(img.ACL[root], rootNode.CreatedBy, actor, admin, s.lists.Load())
+}
+
+func (s *Store) NodePermission(space, nodeID uuid.UUID, actor string, admin bool) (uuid.UUID, Permission) {
+	img := s.Image(space)
+	if img == nil {
+		return uuid.Nil, PermNone
+	}
+	root := img.RootOf(nodeID)
+	if root == uuid.Nil {
+		return uuid.Nil, PermNone
+	}
+	rootNode, ok := img.Nodes[root]
+	if !ok {
+		return root, PermNone
+	}
+	return root, EvalACL(img.ACL[root], rootNode.CreatedBy, actor, admin, s.lists.Load())
 }

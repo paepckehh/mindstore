@@ -65,6 +65,7 @@ type subscriber struct {
 type publishReq struct {
 	typ  string
 	data json.RawMessage
+	root uuid.UUID
 	ack  chan uint64
 }
 
@@ -90,9 +91,12 @@ type leaveReq struct{ user User }
 
 type listReq struct{ reply chan []User }
 
+type rootFilter func(user *User, root uuid.UUID) bool
+
 type Hub struct {
-	space uuid.UUID
-	seq   atomic.Uint64
+	space  uuid.UUID
+	seq    atomic.Uint64
+	filter atomic.Pointer[rootFilter]
 
 	pubCh   chan publishReq
 	subCh   chan subscribeReq
@@ -131,14 +135,34 @@ func (h *Hub) Self() uuid.UUID { return h.space }
 
 func (h *Hub) Seq() uint64 { return h.seq.Load() }
 
-func (h *Hub) publish(typ string, data any) uint64 {
+func (h *Hub) SetFilter(fn func(user *User, root uuid.UUID) bool) {
+	if fn == nil {
+		h.filter.Store(nil)
+		return
+	}
+	f := rootFilter(fn)
+	h.filter.Store(&f)
+}
+
+func (h *Hub) visible(user *User, root uuid.UUID) bool {
+	if root == uuid.Nil {
+		return true
+	}
+	fp := h.filter.Load()
+	if fp == nil || *fp == nil {
+		return true
+	}
+	return (*fp)(user, root)
+}
+
+func (h *Hub) publish(typ string, data any, root uuid.UUID) uint64 {
 	raw, err := json.Marshal(data)
 	if err != nil {
 		raw = []byte("null")
 	}
 	ack := make(chan uint64, 1)
 	select {
-	case h.pubCh <- publishReq{typ: typ, data: raw, ack: ack}:
+	case h.pubCh <- publishReq{typ: typ, data: raw, root: root, ack: ack}:
 	case <-h.doneCh:
 		return h.Seq()
 	}
@@ -150,7 +174,11 @@ func (h *Hub) publish(typ string, data any) uint64 {
 	}
 }
 
-func (h *Hub) Publish(typ string, data any) uint64 { return h.publish(typ, data) }
+func (h *Hub) Publish(typ string, data any) uint64 { return h.publish(typ, data, uuid.Nil) }
+
+func (h *Hub) PublishRoot(root uuid.UUID, typ string, data any) uint64 {
+	return h.publish(typ, data, root)
+}
 
 func (h *Hub) Subscribe(since uint64, user *User) *Subscription {
 	reply := make(chan *subReply, 1)
@@ -219,6 +247,7 @@ func (h *Hub) run() {
 	type ringEntry struct {
 		seq   uint64
 		frame []byte
+		root  uuid.UUID
 	}
 	var ring []ringEntry
 	subs := map[*subscriber]bool{}
@@ -245,6 +274,25 @@ func (h *Hub) run() {
 		}
 		for s := range subs {
 			if !s.authed {
+				continue
+			}
+			select {
+			case s.ch <- frame:
+			default:
+				delete(subs, s)
+				close(s.ch)
+			}
+		}
+	}
+	subscriberUser := func(s *subscriber) *User {
+		if s == nil || !s.authed {
+			return nil
+		}
+		return &s.user
+	}
+	broadcastEvent := func(frame []byte, root uuid.UUID) {
+		for s := range subs {
+			if !h.visible(subscriberUser(s), root) {
 				continue
 			}
 			select {
@@ -294,12 +342,12 @@ func (h *Hub) run() {
 		case req := <-h.pubCh:
 			seq++
 			_, frame := makeEvent(req.typ, req.data, seq)
-			ring = append(ring, ringEntry{seq: seq, frame: frame})
+			ring = append(ring, ringEntry{seq: seq, frame: frame, root: req.root})
 			if len(ring) > RingSize {
 				ring = ring[len(ring)-RingSize:]
 			}
 			h.seq.Store(seq)
-			broadcast(frame, true)
+			broadcastEvent(frame, req.root)
 			req.ack <- seq
 		case req := <-h.subCh:
 			sub := &subscriber{ch: make(chan []byte, 64), authed: req.user != nil}
@@ -326,7 +374,7 @@ func (h *Hub) run() {
 					initial = append(initial, []byte(fmt.Sprintf("id: %d\nevent: reset\ndata: %s\n\n", seq, resetRaw)))
 				} else {
 					for _, e := range ring {
-						if e.seq > req.since {
+						if e.seq > req.since && h.visible(req.user, e.root) {
 							initial = append(initial, e.frame)
 						}
 					}
@@ -391,9 +439,10 @@ func (h *Hub) run() {
 }
 
 type Manager struct {
-	mu   sync.Mutex
-	hubs map[uuid.UUID]*Hub
-	ttl  time.Duration
+	mu         sync.Mutex
+	hubs       map[uuid.UUID]*Hub
+	ttl        time.Duration
+	rootFilter func(space uuid.UUID, user *User, root uuid.UUID) bool
 }
 
 func NewManager() *Manager {
@@ -412,15 +461,50 @@ func (m *Manager) Count() int {
 	return len(m.hubs)
 }
 
+func (m *Manager) SetRootFilter(fn func(space uuid.UUID, user *User, root uuid.UUID) bool) {
+	m.mu.Lock()
+	m.rootFilter = fn
+	hubs := make(map[uuid.UUID]*Hub, len(m.hubs))
+	for sp, h := range m.hubs {
+		hubs[sp] = h
+	}
+	m.mu.Unlock()
+	for sp, h := range hubs {
+		space := sp
+		if fn == nil {
+			h.SetFilter(nil)
+			continue
+		}
+		h.SetFilter(func(user *User, root uuid.UUID) bool { return fn(space, user, root) })
+	}
+}
+
 func (m *Manager) Hub(space uuid.UUID) *Hub {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	h := m.hubs[space]
 	if h == nil {
 		h = newHub(space, m.ttl)
+		if m.rootFilter != nil {
+			fn := m.rootFilter
+			sp := space
+			h.SetFilter(func(user *User, root uuid.UUID) bool { return fn(sp, user, root) })
+		}
 		m.hubs[space] = h
 	}
 	return h
+}
+
+func (m *Manager) BroadcastAll(typ string, data any) {
+	m.mu.Lock()
+	hubs := make([]*Hub, 0, len(m.hubs))
+	for _, h := range m.hubs {
+		hubs = append(hubs, h)
+	}
+	m.mu.Unlock()
+	for _, h := range hubs {
+		h.Publish(typ, data)
+	}
 }
 
 func (m *Manager) LeaveAll(user User) {

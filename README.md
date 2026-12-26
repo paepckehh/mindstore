@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero.svg" alt="mindstore — Mission Control. Public read. OIDC write. One mind-space tree." width="100%">
+  <img src="assets/hero.svg" alt="mindstore — Mission Control. Public read by default. Root ACLs. OIDC write. One mind-space tree." width="100%">
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 
 <h1 align="center">mindstore</h1>
 <p align="center"><strong>A living tree of ideas for your team — without the login wall.</strong><br>
-Public read. OIDC-gated writes. One static Go binary. Zero CDN. Zero framework.</p>
+Public read by default. Per-root ACLs. OIDC-gated writes. One static Go binary. Zero CDN. Zero framework.</p>
 
 <p align="center">
   <a href="#-the-tour"><kbd>The tour</kbd></a> ·
@@ -30,7 +30,7 @@ Public read. OIDC-gated writes. One static Go binary. Zero CDN. Zero framework.<
 ---
 
 > [!IMPORTANT]
-> **Public read, OIDC-gated write. Self-hosted, single-binary, zero external dependencies.**
+> **Public read by default, per-root rights, OIDC-gated writes. Self-hosted, single-binary, zero external dependencies.**
 
 > [!TIP]
 > **TL;DR** — `make run` → open `http://127.0.0.1:7230` → read everything immediately, no login.
@@ -43,11 +43,22 @@ Public read. OIDC-gated writes. One static Go binary. Zero CDN. Zero framework.<
 a strict tree — up to **255 roots**, **255 children per node**, **255 levels deep** — and
 renders it as a spatial **Mission Control observatory** in the browser.
 
-- **Reading is public and barrier-free.** Scene, snapshot, search, downloads, Atlas, live
-  updates and the read-only content stage all work without an account.
-- **Writing needs a session.** OIDC (Authelia) login unlocks create, edit, move, upload,
-  restore, trash and presence. Anonymous write attempts never mutate optimistically; the
-  login popover opens and keeps your view and draft.
+- **Reading is public by default and barrier-free.** Scene, snapshot, search, downloads,
+  Atlas, live updates and the read-only content stage all work without an account on
+  default roots (`public=view`).
+- **Rights per root node.** Each root carries an ACL with three levels: `view`, `modify`
+  (incl. add/edit/move/upload) and `admin` (change rights, delete/restore/purge). Grants
+  go to `public` (anyone, even anonymous), `authenticated` (any session), a specific
+  user or a public user list. Only roots have ACLs; all descendants inherit the root's
+  requirement. New roots default to `public=view`, `authenticated=modify`, creator
+  `admin`; `OIDC_ADMIN_GROUP` is admin everywhere.
+- **Lists everyone can share.** Any authenticated user can create publicly visible user
+  lists (name + member emails); list names/members are readable without login and can be
+  attached to root ACLs. Creators/global admins edit or delete a list.
+- **Writing needs a session and the right level.** OIDC (Authelia) login unlocks create,
+  edit, move, upload and presence according to the root ACL; delete/ACL changes need
+  `admin`. Anonymous or unauthorized writes never mutate optimistically; unauthorized
+  reads return 404 and SSE/snapshot/search are filtered per requester.
 - **Everything is embedded.** HTML, CSS, plain ES modules, SVG crew sprites and the
   runtime are inside one binary. No npm, no build step, no CDN, no telemetry.
 - **Every change is ordered by the server.** A central write queue commits batches in
@@ -74,7 +85,7 @@ make run
 Production flavour:
 
 ```bash
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X paepcke.de/mindstore/internal/version.Version=v0.0.100" -o mindstore ./cmd/mindstore
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X paepcke.de/mindstore/internal/version.Version=v0.0.101" -o mindstore ./cmd/mindstore
 
 BIND_ADDR=0.0.0.0:7230 \
 MINDSTORE_DB_DIR=/var/lib/mindstore/db \
@@ -143,7 +154,7 @@ Generic NixOS integration (standard NixOS):
 <tr><th align="left">✨ Feature</th><th align="left">What it actually does</th></tr>
 <tr><td>🌌 <b>Mission Control canvas</b></td><td>Roots orbit the centre, children burst radially from open nodes, collapsed nodes show up to 12 orbit dots plus a count. Pan, pinch/ctrl-wheel zoom, momentum, curved camera flights, push impulses — all through one 120 Hz spring engine that sleeps completely at rest.</td></tr>
 <tr><td>🔗 <b>Static links to exact expand/collapse state</b></td><td>The URL is the view: <code>/s/{space}/n/{node}?open={id1,id2}</code>. Deep links auto-expand ancestors, the inspector copies the exact link, reload and back/forward restore the same open trail, focus and stage — including toggled roots.</td></tr>
-<tr><td>🔓 <b>Public read, auth-gated write</b></td><td>No login wall. Anonymous visitors pan, zoom, search, open Markdown/PDF/bookmarks, download files, use Atlas and watch live changes. OIDC login is a compact top-right control and only unlocks mutations and presence.</td></tr>
+<tr><td>🔓 <b>Public read by default, root ACLs, auth-gated write</b></td><td>No login wall on default roots. Anonymous visitors pan, zoom, search, open Markdown/PDF/bookmarks, download files, use Atlas and watch live changes. Each root carries ACLs for <code>view</code>, <code>modify</code> (add/edit/move/upload) and <code>admin</code> (rights/delete) granted to <code>public</code>, <code>authenticated</code>, specific users or public user lists; descendants inherit the root ACL. OIDC login is a compact top-right control; snapshot, search, trash and SSE are filtered per requester.</td></tr>
 <tr><td>🧠 <b>Grounded AI — never silent</b></td><td>Optional ATLAS ask bar streams answers grounded in node titles/content. Citations are validated against real node IDs, clicking a chip flies the camera to the source, and suggestions arrive as ghost cards until you accept them through the normal write queue.</td></tr>
 <tr><td>🛰️ <b>Shared realtime stream</b></td><td>One <code>EventSource</code> per browser via Web Locks leader tab + <code>BroadcastChannel</code> fan-out. Snapshot <code>seq</code> seeds <code>?since=</code>, a 1024-event ring replays gaps, older gaps send <code>reset</code>, slow subscribers are evicted, and heartbeats keep proxies open. Structural writes also publish the affected parent/sibling nodes so counts and order stay consistent.</td></tr>
 <tr><td>👥 <b>Presence, follow &amp; presenter</b></td><td>Authenticated users get live world-space cursors, selection rings, laser pointer and emoji reactions — throttled at 20 Hz, latest-wins, never stored or replayed. Click an avatar to follow someone; any local input detaches with a hint. Presenter mode shares your camera with followers.</td></tr>
@@ -164,8 +175,9 @@ Generic NixOS integration (standard NixOS):
 
 ```mermaid
 graph LR
-    A[Browser action<br/>or keyboard] --> B{Session + CSRF?}
-    B -- no --> L[Login popover<br/>view + draft kept]
+    A[Browser action<br/>or keyboard] --> B{Session, CSRF,<br/>root permission?}
+    B -- no/anonymous --> L[Login popover<br/>view + draft kept]
+    B -- forbidden --> T[403 error toast<br/>view kept]
     B -- yes --> Q[Optimistic pending node<br/>central write queue]
     Q --> W[Writer goroutine<br/>group commit ≤500 / 50ms]
     W --> DB[(SQLite WAL<br/>BEGIN IMMEDIATE · CHECKs)]
@@ -202,30 +214,55 @@ assets/              hero.svg and portal screenshot for this README
 | `GET` | `/healthz`, `/api/v1/config` | – | Liveness/version, public brand/login/agent config + auth hint |
 | `GET` | `/api/auth/login`, `/api/auth/callback`, `/api/auth/me` | – | OIDC flow, session probe |
 | `POST` | `/api/auth/logout` | session + CSRF | Revoke session, drop presence |
-| `GET` | `/api/v1/spaces` | – | List spaces with counts |
+| `GET` | `/api/v1/spaces` | – | List spaces with visible counts |
 | `POST`/`PATCH` | `/api/v1/spaces`, `/api/v1/spaces/{space}` | admin + CSRF | Create / rename space |
-| `GET` | `/api/v1/s/{space}` | – | Snapshot: gzip NDJSON stream (default) or JSON with `Accept: application/json` |
-| `GET` | `/api/v1/s/{space}/events?since={seq}` | – (presence authed) | SSE hot stream with `Last-Event-ID` |
-| `GET` | `/api/v1/s/{space}/search?q=&kind=&creator=&from=&to=` | – | Title/subtitle/content/URL search with filters |
-| `GET` | `/api/v1/s/{space}/nodes/{node}` | – | Node + ancestor trail |
-| `GET` | `/api/v1/s/{space}/nodes/{node}/content` | – | Decoded content download/inline (PDF sandboxed) |
-| `GET` | `/api/v1/s/{space}/nodes/{node}/favicon` | – | Cached bookmark favicon |
-| `POST` | `/api/v1/s/{space}/nodes/{node}/favicon` | session + CSRF | Upload/replace bookmark favicon |
-| `POST` | `/api/v1/s/{space}/nodes/{node}/favicon/fetch` | session + CSRF | Fetch favicon + site metadata synchronously |
-| `POST` | `/api/v1/s/{space}/nodes` | session + CSRF | Create node (plain, bookmark URL, markdown/text) |
-| `PATCH` | `/api/v1/s/{space}/nodes/{node}` | session + CSRF | Update title/subtitle/bookmark URL/markdown |
-| `PUT` | `/api/v1/s/{space}/nodes/{node}/content` | session + CSRF | Replace content (JSON markdown, raw text, multipart file) |
-| `POST` | `/api/v1/s/{space}/nodes/{node}/move` | session + CSRF | Move/reorder node, cycle/depth/capacity checked |
-| `DELETE` | `/api/v1/s/{space}/nodes/{node}` | session + CSRF | Soft delete subtree to trash |
-| `POST` | `/api/v1/s/{space}/upload` | session + CSRF | Multipart check-in (compress/OCR/crawl), dedupe; `?progress=ndjson` streams steps |
-| `GET`/`DELETE` | `/api/v1/s/{space}/trash` | read / session | List trash, empty trash |
-| `POST`/`DELETE` | `/api/v1/s/{space}/trash/{trash}/restore`, `/trash/{trash}` | session + CSRF | Restore (optional target parent) / purge |
+| `GET` | `/api/v1/lists`, `/api/v1/lists/{list}` | – | Public user lists (name, members, creator) |
+| `POST` | `/api/v1/lists` | session + CSRF | Create public user list (any authenticated) |
+| `PATCH`/`DELETE` | `/api/v1/lists/{list}` | creator/admin + CSRF | Update / delete list (deleting drops ACL grants) |
+| `GET` | `/api/v1/s/{space}` | view (public default) | Filtered snapshot: gzip NDJSON stream (default) or JSON with `Accept: application/json`; meta includes `permissions` |
+| `GET` | `/api/v1/s/{space}/events?since={seq}` | view (public default; presence authed) | SSE hot stream with `Last-Event-ID`, filtered per subscriber root view |
+| `GET` | `/api/v1/s/{space}/search?q=&kind=&creator=&from=&to=` | view | Title/subtitle/content/URL search filtered to visible roots |
+| `GET` | `/api/v1/s/{space}/nodes/{node}` | view | Node + ancestor trail (404 if hidden) |
+| `GET` | `/api/v1/s/{space}/nodes/{node}/content` | view | Decoded content download/inline (PDF sandboxed) |
+| `GET` | `/api/v1/s/{space}/nodes/{node}/favicon` | view | Cached bookmark favicon |
+| `POST` | `/api/v1/s/{space}/nodes/{node}/favicon` | modify + CSRF | Upload/replace bookmark favicon |
+| `POST` | `/api/v1/s/{space}/nodes/{node}/favicon/fetch` | modify + CSRF | Fetch favicon + site metadata synchronously |
+| `POST` | `/api/v1/s/{space}/nodes` | modify (root: session) + CSRF | Create node (plain, bookmark URL, markdown/text) |
+| `PATCH` | `/api/v1/s/{space}/nodes/{node}` | modify + CSRF | Update title/subtitle/bookmark URL/markdown |
+| `PUT` | `/api/v1/s/{space}/nodes/{node}/content` | modify + CSRF | Replace content (JSON markdown, raw text, multipart file) |
+| `POST` | `/api/v1/s/{space}/nodes/{node}/move` | modify; cross-root needs admin+modify + CSRF | Move/reorder node, cycle/depth/capacity checked |
+| `DELETE` | `/api/v1/s/{space}/nodes/{node}` | admin + CSRF | Soft delete subtree to trash |
+| `GET` | `/api/v1/s/{space}/nodes/{node}/acl` | admin | Root ACL entries |
+| `PUT` | `/api/v1/s/{space}/nodes/{node}/acl` | admin + CSRF | Replace root ACL `{entries:[{principal,permission}]}` |
+| `POST` | `/api/v1/s/{space}/upload` | modify (root: session) + CSRF | Multipart check-in (compress/OCR/crawl), dedupe; `?progress=ndjson` streams steps |
+| `GET`/`DELETE` | `/api/v1/s/{space}/trash` | view / admin | List visible trash, empty trash |
+| `POST`/`DELETE` | `/api/v1/s/{space}/trash/{trash}/restore`, `/trash/{trash}` | admin + CSRF | Restore (optional target parent) / purge |
 | `POST`/`DELETE` | `/api/v1/s/{space}/presence` | session + CSRF | Ephemeral cursor/selection/laser/reaction, 20 Hz limit |
 | `POST` | `/api/v1/s/{space}/ask` | – | Streamed ATLAS answer (NDJSON chunks + citations + suggestions) |
 | `GET`/`POST` | `/api/v1/admin/status`, `/api/v1/admin/maintenance` | admin | System statistics, manual maintenance round |
 
 Mutating requests require the session cookie **and** header `X-Mindstore-CSRF: 1` (plus same-origin
-`Origin`/`Referer` when present). Anonymous or expired writes return `401 {"error":"login_required"}`.
+`Origin`/`Referer` when present) **and** the root permission (`modify` or `admin`). Anonymous or
+expired writes return `401 {"error":"login_required"}`; authenticated sessions without the needed
+root level return `403`. Hidden-root reads return `404` and never appear in snapshot, search, trash
+or SSE.
+
+### 🔐 Rights model
+
+- **Levels** (monotonic): `view` < `modify` (add/edit/move/upload) < `admin` (change rights, delete,
+  restore, purge).
+- **Principals**: `public` (anyone, including anonymous), `authenticated` (any session),
+  `user:<email>` (specific user), `list:<uuid>` (member of a public user list).
+- **Root-only ACLs**: only root nodes (`depth = 1`) hold ACL entries; every descendant inherits
+  its root's requirement. Editing/moving within a root needs `modify`; moving across roots needs
+  `admin` on the source and `modify` on the destination; promoting a child to a root copies the
+  source ACL, demoting a root drops its ACL.
+- **Default ACL**: new roots get `public=view`, `authenticated=modify`, creator `admin`. Existing
+  roots receive the same in migration v5. `OIDC_ADMIN_GROUP` is implicit `admin` everywhere; an
+  explicit empty ACL leaves only global admins with access.
+- **Lists**: publicly visible (readable without login), created by any authenticated user; creator
+  or global admin edits/deletes. Deleting a list removes ACL grants that referenced it and
+  triggers a snapshot reload via `acl.changed`.
 
 ### ⌨️ Keyboard & deep links
 
@@ -292,7 +329,10 @@ and embedded WebUI asset budgets + Markdown sanitizer via Node.
 - **Single writer goroutine.** Writes serialize by design; the fsync/group-commit amortization keeps
   it fast for collaborative editing, not bulk ingestion.
 - **OIDC is required to write.** Without a reachable provider the app still serves all public reads
-  and shows a clear „Anmelden derzeit nicht verfügbar“ state; there is no local password store.
+  (roots with `public=view`) and shows a clear „Anmelden derzeit nicht verfügbar“ state; there is
+  no local password store. Hidden roots require a session with a matching ACL grant.
+- **Lists are public by design.** Names and member emails of user lists are readable without
+  login so ACLs can reference a shared directory of lists.
 - **Presence is ephemeral.** Cursors, lasers and reactions are never persisted or replayed and need
   an authenticated SSE connection.
 - **AI is optional.** Without `OPENAPI_AGENT_URL` the Ask bar and ATLAS hide gracefully; without

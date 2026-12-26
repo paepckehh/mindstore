@@ -59,15 +59,17 @@ type Node struct {
 }
 
 type TrashItem struct {
-	ID           uuid.UUID `json:"id"`
-	Space        uuid.UUID `json:"space_id"`
-	Parent       uuid.UUID `json:"parent_id"`
-	Pos          uint16    `json:"pos"`
-	DeletedAt    time.Time `json:"deleted_at"`
-	DeletedBy    string    `json:"deleted_by"`
-	SubtreeCount int       `json:"subtree_count"`
-	RootTitle    string    `json:"root_title"`
-	RootKind     Kind      `json:"root_kind"`
+	ID            uuid.UUID  `json:"id"`
+	Space         uuid.UUID  `json:"space_id"`
+	Parent        uuid.UUID  `json:"parent_id"`
+	Pos           uint16     `json:"pos"`
+	DeletedAt     time.Time  `json:"deleted_at"`
+	DeletedBy     string     `json:"deleted_by"`
+	SubtreeCount  int        `json:"subtree_count"`
+	RootTitle     string     `json:"root_title"`
+	RootKind      Kind       `json:"root_kind"`
+	ACL           []ACLEntry `json:"-"`
+	RootCreatedBy string     `json:"-"`
 }
 
 type Change struct {
@@ -75,6 +77,7 @@ type Change struct {
 	Node         *Node
 	Nodes        []*Node
 	Space        *Space
+	SpaceID      uuid.UUID
 	NodeID       uuid.UUID
 	ParentID     uuid.UUID
 	TrashID      uuid.UUID
@@ -89,6 +92,7 @@ var (
 	ErrValidation = errors.New("validation failed")
 	ErrCycle      = errors.New("cycle detected")
 	ErrClosed     = errors.New("store closed")
+	ErrForbidden  = errors.New("forbidden")
 )
 
 func ValidateActor(v string) error {
