@@ -1,0 +1,43 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+# goreleaser v2 configuration
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  -
+    id: "mindstore"
+    binary: mindstore
+    main: ./cmd/mindstore
+    env:
+      - CGO_ENABLED=0
+    # Link the release tag into the binary (startup log, /api/v1/status, WebUI)
+    # so shipped artifacts report their version.
+    ldflags:
+      - -s -w -X paepcke.de/mindstore/internal/version.Version=v{{ .Version }}
+    goos:
+      - linux
+      - freebsd
+    goarch:
+      - amd64
+      - arm64
+archives:
+  -
+    id: mindstore-binaries
+    name_template: "mindstore-{{ .Os }}_{{ .Arch }}_{{ .Version }}"
+    files:
+      - README.md
+      - ARCHITECTURE.md
+checksum:
+  name_template: 'checksums.txt'
+snapshot:
+  name_template: "{{ .Tag }}-next"
+release:
+  draft: false
+  prerelease: auto
+  name_template: "{{ .Tag }}"
+changelog:
+  use: github
+  sort: asc
